@@ -233,6 +233,254 @@ public class CoreDbService
         });
     }
 
+    /// <summary>
+    /// Insert a staging feature geometry, automatically transforming from     
+    /// <paramref name="fromSrid"/> → EPSG:4326 via PostGIS ST_Transform.      
+    /// Use this when the source WKT is in EPSG:3857 (Web Mercator, metres).   
+    /// Supports POLYGON, LINESTRING, and MULTILINESTRING WKT.
+    /// </summary>
+    public async Task InsertStagingFeatureGeometryTransformAsync(
+        Guid iTwinId, Guid featureId, short bucketId,
+        string geometryType, string wkt, int fromSrid = 3857)
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        var id = Guid.NewGuid();
+        var sql = @"
+            INSERT INTO staging_import_feature_geometries
+                (id, itwin_id, feature_id, geometry_type, source_geometry, bucket_id)
+            VALUES
+                (@Id, @ITwinId, @FeatureId, @GeometryType,
+                 ST_Transform(ST_SetSRID(ST_GeomFromText(@Wkt), @FromSrid), 4326),
+                 @BucketId)";
+        await conn.ExecuteAsync(sql, new
+        {
+            Id = id,
+            ITwinId = iTwinId,
+            FeatureId = featureId,
+            GeometryType = geometryType,
+            Wkt = wkt,
+            FromSrid = fromSrid,
+            BucketId = bucketId
+        });
+    }
+
+    /// <summary>
+    /// Builds a concave hull POLYGON from a point cloud using PostGIS
+    /// <c>ST_ConcaveHull(ST_Collect(points), targetPercent)</c> and returns its WKT.
+    /// <para>
+    /// Use this after <see cref="RpcIModelService.ExportGraphicsAsync"/> to convert
+    /// a BRep mesh point cloud into a proper 2D footprint polygon.
+    /// </para>
+    /// </summary>
+    /// <param name="pointsWgs84">
+    ///   List of (Longitude, Latitude) pairs in EPSG:4326 (already WGS84-converted).
+    /// </param>
+    /// <param name="targetPercent">
+    ///   Concaveness: 1.0 = convex hull; 0.9 = 10% concave; 0.7 = tightly wrapped.
+    ///   Default 0.9 — good balance between accuracy and robustness.
+    /// </param>
+    /// <returns>WKT POLYGON in EPSG:4326, or null if fewer than 3 points supplied.</returns>
+    public async Task<string?> ComputeConcaveHullAsync(
+        IReadOnlyList<(double Lon, double Lat)> pointsWgs84,
+        double targetPercent = 0.9)
+    {
+        if (pointsWgs84.Count < 3) return null;
+
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+
+        // Build a VALUES list: ST_Collect(ARRAY[ST_MakePoint(lon,lat), ...])
+        // Use a parameterised unnest to avoid huge SQL strings for large meshes.
+        var lons = pointsWgs84.Select(p => p.Lon).ToArray();
+        var lats = pointsWgs84.Select(p => p.Lat).ToArray();
+
+        const string sql = @"
+            SELECT ST_AsText(
+                ST_ConcaveHull(
+                    ST_Collect(
+                        ARRAY(
+                            SELECT ST_MakePoint(lon, lat)
+                            FROM unnest(@Lons, @Lats) AS t(lon, lat)
+                        )
+                    ),
+                    @TargetPercent
+                )
+            )";
+
+        return await conn.ExecuteScalarAsync<string>(sql,
+            new { Lons = lons, Lats = lats, TargetPercent = targetPercent },
+            commandTimeout: 60);
+    }
+
+    /// <summary>
+    /// Full pipeline for a BRep element's tessellated point cloud:
+    ///   1. Build concave hull POLYGON via <see cref="ComputeConcaveHullAsync"/>.
+    ///   2. Compute medial axis via <c>CG_ApproximateMedialAxis</c> / <c>ST_ApproximateMedialAxis</c>.
+    ///   3. Run BFS longest-path via <see cref="LinestringSpineExtractor.ExtractSpineFromMultilineWkt"/>.
+    /// </summary>
+    /// <param name="pointsWgs84">WGS84 (lon, lat) pairs from exportGraphics.</param>
+    /// <param name="sfcFunc">PostGIS function name from <see cref="EnsureSfcgalAsync"/>.</param>
+    /// <param name="pruneMinLength">Minimum branch length in degrees to keep (default 0.005° ≈ 550 m).</param>
+    /// <returns>
+    ///   (HullWkt, SpineWkt, Summary) — hull polygon + spine LINESTRING both in EPSG:4326,
+    ///   or (null, null, reason) when the point cloud is too small or degenerate.
+    /// </returns>
+    public async Task<(string? HullWkt, string? SpineWkt, string Summary)>
+        ComputeSpineFromPointCloudAsync(
+            IReadOnlyList<(double Lon, double Lat)> pointsWgs84,
+            string sfcFunc,
+            double pruneMinLength = 0.005)
+    {
+        if (pointsWgs84.Count < 3)
+            return (null, null, $"Too few points ({pointsWgs84.Count}) for hull");
+
+        // Step 1 — concave hull polygon
+        var hullWkt = await ComputeConcaveHullAsync(pointsWgs84, targetPercent: 0.9);
+        if (string.IsNullOrEmpty(hullWkt))
+            return (null, null, "ST_ConcaveHull returned NULL");
+
+        // Step 2 — medial axis (straight skeleton) via PostGIS SFCGAL
+        var medialRaw = await ComputeMedialAxisFromWktAsync(hullWkt, sfcFunc, fromSrid: 4326);
+        if (string.IsNullOrEmpty(medialRaw))
+            return (hullWkt, null, "Medial axis returned NULL");
+
+        // Step 3 — BFS longest-path spine
+        var (summary, spineWkt) = LinestringSpineExtractor.ExtractSpineFromMultilineWkt(
+            medialRaw, srid: 4326, keyPrecision: 8,
+            pruneMinLength: pruneMinLength, simplifyTolerance: 0);
+
+        return (hullWkt, spineWkt, summary);
+    }
+
+    /// <summary>
+    /// Checks if the postgis_sfcgal extension is installed on the staging DB.
+    /// If not installed, attempts to CREATE EXTENSION postgis_sfcgal.
+    /// Returns (IsInstalled, FunctionName) where FunctionName is the callable variant.
+    /// </summary>
+    public async Task<(bool IsInstalled, string FunctionName)> EnsureSfcgalAsync()
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+
+        // Check extension
+        var extInstalled = await conn.ExecuteScalarAsync<bool>(@"
+            SELECT EXISTS (
+                SELECT 1 FROM pg_extension WHERE extname = 'postgis_sfcgal'
+            )");
+
+        if (!extInstalled)
+        {
+            Console.WriteLine("  [SFCGAL] postgis_sfcgal extension not found — attempting CREATE EXTENSION...");
+            try
+            {
+                await conn.ExecuteAsync("CREATE EXTENSION IF NOT EXISTS postgis_sfcgal");
+                Console.WriteLine("  [SFCGAL] Extension created successfully.");
+                extInstalled = true;
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    "postgis_sfcgal extension is not installed and could not be created automatically. " +
+                    "Ask your DBA to run:  CREATE EXTENSION postgis_sfcgal;\n" +
+                    $"Details: {ex.Message}");
+            }
+        }
+        else
+        {
+            Console.WriteLine("  [SFCGAL] postgis_sfcgal extension is installed ✓");
+        }
+
+        // Prefer CG_ (PostGIS 3.5+), fall back to ST_ (PostGIS 2.2–3.4)
+        var hasCg = await conn.ExecuteScalarAsync<bool>(@"
+            SELECT EXISTS (
+                SELECT 1 FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE p.proname = 'cg_approximatemedialaxis'
+            )");
+
+        var funcName = hasCg ? "CG_ApproximateMedialAxis" : "ST_ApproximateMedialAxis";
+        Console.WriteLine($"  [SFCGAL] Using function : {funcName}");
+        return (extInstalled, funcName);
+    }
+
+    /// <summary>
+    /// Computes the medial axis by passing the polygon WKT directly to PostGIS.
+    /// Use this when the polygon has NOT yet been inserted into the staging DB.
+    /// Input WKT must be a POLYGON in <paramref name="fromSrid"/> (default 4326).
+    /// Returns the medial axis as WKT in EPSG:4326.
+    /// </summary>
+    public async Task<string> ComputeMedialAxisFromWktAsync(string polygonWkt, string funcName, int fromSrid = 4326)
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        var sql = $@"
+            SELECT ST_AsText(
+                ST_Transform(
+                    {funcName}(ST_Transform(ST_SetSRID(ST_GeomFromText(@Wkt), @FromSrid), 3857)),
+                    4326
+                )
+            )";
+        var result = await conn.ExecuteScalarAsync<string>(sql,
+            new { Wkt = polygonWkt, FromSrid = fromSrid },
+            commandTimeout: 300);
+
+        return result ?? throw new InvalidOperationException(
+            $"{funcName} returned NULL — the polygon may be invalid (check ST_IsValid).");
+    }
+
+    /// <summary>
+    /// Computes the medial axis using the polygon geometry that is ALREADY stored
+    /// in staging_import_feature_geometries (by featureId).
+    /// PostGIS reads the geometry directly — no WKT round-trip over the wire.
+    /// Returns the medial axis as WKT in EPSG:4326.
+    /// </summary>
+    public async Task<string> ComputeMedialAxisFromFeatureAsync(Guid featureId, string funcName)
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        // source_geometry is stored as EPSG:4326 — transform to 3857 for SFCGAL (works in metres)
+        // then transform result back so caller gets 4326 WKT consistent with WKT-based variant
+        var sql = $@"
+            SELECT ST_AsText(
+                ST_Transform(
+                    {funcName}(ST_Transform(source_geometry, 3857)),
+                    4326
+                )
+            )
+            FROM staging_import_feature_geometries
+            WHERE feature_id = @FeatureId
+            LIMIT 1";
+        var result = await conn.ExecuteScalarAsync<string>(sql,
+            new { FeatureId = featureId },
+            commandTimeout: 300);
+
+        return result ?? throw new InvalidOperationException(
+            $"{funcName} returned NULL for feature {featureId}. " +
+            "The polygon may be invalid — check with ST_IsValid().");
+    }
+
+    /// <summary>
+    /// Queries a staged geometry back from the DB and returns validity/size info.
+    /// Useful to verify a geometry was inserted correctly.
+    /// Returns: (IsValid, NumPoints, LengthMetres, WktPreview)
+    /// </summary>
+    public async Task<(bool IsValid, int NumPoints, double LengthM, string WktPreview)>
+        GetFeatureGeometrySummaryAsync(Guid featureId)
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        const string sql = @"
+            SELECT ST_IsValid(source_geometry)                        AS is_valid,
+                   ST_NPoints(source_geometry)                        AS num_points,
+                   ST_Length(ST_Transform(source_geometry, 3857))     AS length_m,
+                   left(ST_AsText(source_geometry), 120)              AS wkt_preview
+            FROM staging_import_feature_geometries
+            WHERE feature_id = @FeatureId
+            LIMIT 1";
+        var row = await conn.QueryFirstOrDefaultAsync(sql, new { FeatureId = featureId });
+        if (row == null)
+            return (false, 0, 0.0, "NOT FOUND IN DB");
+        return ((bool)row.is_valid,
+                (int)row.num_points,
+                (double)row.length_m,
+                (string)(row.wkt_preview ?? ""));
+    }
+
     // ─── Staging DB reads ───
 
     /// <summary>

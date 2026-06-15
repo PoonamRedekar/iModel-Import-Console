@@ -187,10 +187,7 @@ rootCommand.SetHandler(async (context) =>
             return;
         }
 
-        Console.WriteLine($"[INFO] Found {allMappedClassNames.Count} mapped ECClass(es):");
-        foreach (var cn in allMappedClassNames)
-            Console.WriteLine($"    \u2022 {cn}");
-        Console.WriteLine();
+        Console.WriteLine($"[INFO] {allMappedClassNames.Count} mapped ECClass(es) found");
 
         //  Load staging context per mapped segment via RPC queryRows 
         Console.WriteLine("[STEP 1b] Loading staging context + property metadata via RPC queryRows...");
@@ -312,16 +309,8 @@ rootCommand.SetHandler(async (context) =>
             }
 
             stagingContexts[segCn] = (segment, sub, maps, lookup, elementPropNames, aspectPropertiesByClass, aspectPropertyKinds, schema);
-            Console.WriteLine($"  [{segCn}] {maps.Count} mapping(s)  " +
-                $"{elementPropNames.Count} element-props  " +
-                $"{aspectPropertiesByClass.Sum(kv => kv.Value.Count)} aspect-props  " +
-                $"sub={sub?.Id.ToString()[..8] ?? "MISSING"}\u2026  bucket={sub?.BucketId}");
         }
-        Console.WriteLine();
 
-        // WGS84 coordinate conversion  uses the imodel-query coordinate REST API.
-        // NOTE: IModelApiClient is preserved for reference; only ConvertBatchToWgs84Async
-        // is called here. No ECSQL queries are made through this client.
         using var coordConverter = new IModelApiClient(
             envConfig, new TokenManager(rawToken), iModelId, iTwinId, changesetId);
 
@@ -336,6 +325,11 @@ rootCommand.SetHandler(async (context) =>
             ["skipped"] = 0,
         };
         var invCulture = System.Globalization.CultureInfo.InvariantCulture;
+
+        // Initialize PostGIS SFCGAL extension for polygon → medial-axis conversion
+        var (sfcgalInstalled, sfcgalFunc) = await coreDb.EnsureSfcgalAsync();
+        if (!sfcgalInstalled)
+            Console.WriteLine("  [WARNING] PostGIS SFCGAL not available — polygon spine extraction may fail");
 
         //  Per-class processing loop 
         foreach (var (className, ctx) in stagingContexts)
@@ -361,23 +355,30 @@ rootCommand.SetHandler(async (context) =>
             totalQueried += elementIds.Count;
             if (elementIds.Count == 0) continue;
 
-            //  STEP 3: loadElementProps  element-level props + geometry 
-            Console.WriteLine($"[STEP 3] loadElementProps (wantGeometry:true) \u2014 {elementIds.Count} element(s)");
-            Console.WriteLine($"  {"\u2500\u2500 Element ID \u2500\u2500",20}  {"\u2500\u2500\u2500 Label \u2500\u2500\u2500",32}  {"\u2500\u2500 Resolution path [stream types] \u2500\u2500",34}  {"Pts",3}  ARS");
+            //  STEP 3: loadElementProps  element-level props + geometry (parallel, limit 5 concurrent RPC calls)
+            Console.WriteLine($"[STEP 3] loadElementProps (wantGeometry:true) \u2014 {elementIds.Count} element(s) [parallel]");
             var elemResults = new Dictionary<string, RpcIModelElement>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var elementId in elementIds)
+            var sem = new System.Threading.SemaphoreSlim(5);
+            var loadTasks = elementIds.Select(async elemId =>
             {
-                var elem = await rpcSvc.LoadElementGeometryAsync(
-                    elementId, rawToken, ct,
-                    urlChangeset: workingUrlCs,
-                    extractProps: ctx.ElementPropNames);
+                await sem.WaitAsync(ct);
+                try
+                {
+                    var elem = await rpcSvc.LoadElementGeometryAsync(
+                        elemId, rawToken, ct,
+                        urlChangeset: workingUrlCs,
+                        extractProps: ctx.ElementPropNames);
+                    return (elemId, elem);
+                }
+                finally { sem.Release(); }
+            }).ToList();
 
-                if (elem is null) { Console.WriteLine($"  [{elementId}] \u2192 null"); continue; }
-
-                elemResults[elementId] = elem;
-                var src = elem.GeometrySource;
-                var srcKey = src switch
+            var loadResults = await Task.WhenAll(loadTasks);
+            foreach (var (elemId, elem) in loadResults)
+            {
+                if (elem is null) continue;
+                elemResults[elemId] = elem;
+                var srcKey = elem.GeometrySource switch
                 {
                     "geom" => "geom",
                     "brep+geom" => "brep+geom",
@@ -385,21 +386,9 @@ rootCommand.SetHandler(async (context) =>
                     "brep\u2192point" => "brep\u2192point",
                     _ => elem.IModelCoordinates.Count == 0 ? "skipped" : "bbox_fallback"
                 };
-                if (geomSourceCounts.ContainsKey(srcKey)) geomSourceCounts[srcKey]++;
-                else geomSourceCounts[srcKey] = 1;
-
-                var streamTypes = elem.GeometryTypes.Count > 0
-                    ? $" [{string.Join(",", elem.GeometryTypes.Distinct())}]"
-                    : "";
-                var geomLabel = $"{elem.GeometrySource}{streamTypes}";
-                var isLinear = ElementGeometryExtractor.IsLinear(elem.GeometryTypes, elem.GeometrySource);
-                var arsType = elem.IModelCoordinates.Count == 0 ? "SKIPPED"
-                              : elem.IModelCoordinates.Count == 1 ? "POINT"
-                              : isLinear ? "LINE"
-                              : "POLYGON";
-                Console.WriteLine($"  {elementId,-20}  {$"\"{elem.UserLabel ?? "\u2014"}\"",-32}  {geomLabel,-34}  {elem.IModelCoordinates.Count,3}  \u2192 {arsType}");
+                geomSourceCounts[srcKey] = geomSourceCounts.GetValueOrDefault(srcKey, 0) + 1;
             }
-            Console.WriteLine($"  \u2192 {elemResults.Count}/{elementIds.Count} loaded");
+            Console.WriteLine($"  \u2713 {elemResults.Count}/{elementIds.Count} loaded (parallel)");
 
             //  STEP 4: queryRows  aspect-level properties 
             var aspectData = new Dictionary<string, Dictionary<string, string?>>(StringComparer.OrdinalIgnoreCase);
@@ -441,6 +430,36 @@ rootCommand.SetHandler(async (context) =>
             if (ctx.Submission == null)
             { Console.WriteLine($"  [SKIP] No feature type submission \u2014 nothing staged"); continue; }
 
+            // Batch coordinate conversion: collect all iModel coords once, convert in one call
+            var coordsBatch = new List<(string ElemId, int PointIdx, double X, double Y, double Z)>();
+            var elemCoordIndexes = new Dictionary<string, (int StartIdx, int Count)>(StringComparer.OrdinalIgnoreCase);
+            int batchIdx = 0;
+
+            foreach (var (elemId, elem) in elemResults)
+            {
+                if (elem.IModelCoordinates.Count == 0) continue;
+                int startIdx = batchIdx;
+                foreach (var coord in elem.IModelCoordinates)
+                {
+                    coordsBatch.Add((elemId, batchIdx - startIdx, coord[0], coord[1], 0.0));
+                    batchIdx++;
+                }
+                elemCoordIndexes[elemId] = (startIdx, batchIdx - startIdx);
+            }
+
+            var wgs84Batch = coordsBatch.Count > 0
+                ? await coordConverter.ConvertBatchToWgs84Async(
+                    coordsBatch.Select(c => (X: c.X, Y: c.Y, Z: c.Z)).ToList(), ct)
+                : new List<(double Lon, double Lat)?>();
+
+            var convertedCoords = new Dictionary<string, List<(double Lon, double Lat)>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < coordsBatch.Count; i++)
+            {
+                var (elemId, _, _, _, _) = coordsBatch[i];
+                if (!convertedCoords.ContainsKey(elemId)) convertedCoords[elemId] = new();
+                if (wgs84Batch[i].HasValue) convertedCoords[elemId].Add(wgs84Batch[i]!.Value);
+            }
+
             foreach (var (elementId, elem) in elemResults)
             {
                 var featureId = await coreDb.InsertStagingFeatureAsync(
@@ -471,50 +490,84 @@ rootCommand.SetHandler(async (context) =>
                         ctx.Submission.BucketId, srcVal, finalVal);
                 }
 
-                // Stage geometry: batch WGS84 conversion  WKT
-                if (elem.IModelCoordinates.Count > 0)
+                // Stage geometry using pre-converted batch coordinates
+                if (convertedCoords.TryGetValue(elementId, out var validPts) && validPts.Count > 0)
                 {
-                    var iModelPts = elem.IModelCoordinates.Select(c => (X: c[0], Y: c[1], Z: 0.0)).ToList();
-                    var wgs84Pts = await coordConverter.ConvertBatchToWgs84Async(iModelPts, ct);
-                    var validPts = wgs84Pts.Where(p => p.HasValue).Select(p => p!.Value).ToList();
+                    string wkt, geomType;
+                    bool isLinear = ElementGeometryExtractor.IsLinear(elem.GeometryTypes, elem.GeometrySource);
 
-                    if (validPts.Count > 0)
+                    if (validPts.Count == 1)
                     {
-                        string wkt, geomType;
-                        bool isLinear = ElementGeometryExtractor.IsLinear(elem.GeometryTypes, elem.GeometrySource);
-
-                        if (validPts.Count == 1)
-                        {
-                            wkt = $"POINT({validPts[0].Longitude.ToString("F8", invCulture)} {validPts[0].Latitude.ToString("F8", invCulture)})";
-                            geomType = "POINT";
-                        }
-                        else if (isLinear)
-                        {
-                            var coords2 = validPts
-                                .Select(p => $"{p.Longitude.ToString("F8", invCulture)} {p.Latitude.ToString("F8", invCulture)}");
-                            wkt = $"LINESTRING({string.Join(", ", coords2)})";
-                            geomType = "LINE";
-                        }
-                        else
-                        {
-                            var ring = validPts
-                                .Select(p => $"{p.Longitude.ToString("F8", invCulture)} {p.Latitude.ToString("F8", invCulture)}")
-                                .ToList();
-                            ring.Add(ring[0]);  // close the ring
-                            wkt = $"POLYGON(({string.Join(", ", ring)}))";
-                            geomType = "POLYGON";
-                        }
-
-                        await coreDb.InsertStagingFeatureGeometryAsync(
-                            iTwinGuid, featureId, ctx.Submission.BucketId, geomType, wkt);
-                        geomStagedCount++;
-                        Console.WriteLine($"  [{elementId}] staged id={featureId.ToString()[..8]}\u2026  geo={geomType} ({validPts.Count} WGS84 pts)");
+                        wkt = $"POINT({validPts[0].Lon.ToString("F8", invCulture)} {validPts[0].Lat.ToString("F8", invCulture)})";
+                        geomType = "POINT";
+                    }
+                    else if (isLinear)
+                    {
+                        var coords2 = validPts
+                            .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}");
+                        wkt = $"LINESTRING({string.Join(", ", coords2)})";
+                        geomType = "LINE";
                     }
                     else
-                        Console.WriteLine($"  [{elementId}] staged id={featureId.ToString()[..8]}\u2026  geo=SKIPPED (no GCS)");
+                    {
+                        // POLYGON → medial axis via PostGIS SFCGAL → spine via BFS
+                        var ring = validPts
+                            .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}")
+                            .ToList();
+                        ring.Add(ring[0]);  // close the ring
+                        var polygonWkt = $"POLYGON(({string.Join(", ", ring)}))";
+                        
+                        try
+                        {
+                            // Step 1: Compute medial axis via PostGIS SFCGAL function
+                            var medialAxisWkt = await coreDb.ComputeMedialAxisFromWktAsync(
+                                polygonWkt, sfcgalFunc, fromSrid: 4326);
+                            
+                            // Step 2: MULTILINESTRING (medial axis) → BFS spine (no pruning — elements are metres-scale)
+                            var (spineSummary, spineWkt) = LinestringSpineExtractor.ExtractSpineFromMultilineWkt(
+                                medialAxisWkt, srid: 4326, keyPrecision: 8,
+                                pruneMinLength: 0, simplifyTolerance: 0);
+
+                            if (string.IsNullOrEmpty(spineWkt))
+                            {
+                                // Spine extraction failed (degenerate geometry) — skip staging
+                                continue;
+                            }
+
+                            // Check if spine is degenerate (zero-length) — extract first point and use as POINT geometry
+                            if (spineSummary.Contains("0.00 km") || spineSummary.Contains("0.0 km"))
+                            {
+                                // Extract first coordinate from LINESTRING((lon lat, lon lat))
+                                var match = System.Text.RegularExpressions.Regex.Match(spineWkt, @"LINESTRING\s*\(\s*([\d.\-]+)\s+([\d.\-]+)");
+                                if (match.Success && double.TryParse(match.Groups[1].Value, out var pointLon) &&
+                                    double.TryParse(match.Groups[2].Value, out var pointLat))
+                                {
+                                    wkt = $"POINT({pointLon.ToString("F8", invCulture)} {pointLat.ToString("F8", invCulture)})";
+                                    geomType = "POINT";
+                                }
+                                else
+                                {
+                                    // Failed to extract point — skip
+                                    continue;
+                                }
+                            }
+                            else
+                            {
+                                wkt = spineWkt;
+                                geomType = "LINE";
+                            }
+                        }
+                        catch (Exception spineEx)
+                        {
+                            Console.WriteLine($"  [{elementId}] polygon→medial-axis→spine extraction failed: {spineEx.Message}");
+                            continue;
+                        }
+                    }
+
+                    await coreDb.InsertStagingFeatureGeometryAsync(
+                        iTwinGuid, featureId, ctx.Submission.BucketId, geomType, wkt);
+                    geomStagedCount++;
                 }
-                else
-                    Console.WriteLine($"  [{elementId}] staged id={featureId.ToString()[..8]}\u2026  geo=SKIPPED (no coords)");
             }
             Console.WriteLine($"  \u2713 {elemResults.Count} feature(s) staged for '{className}'");
         }
