@@ -38,6 +38,22 @@ public sealed class RpcIModelElement
   public List<double[]> IModelCoordinates { get; init; } = new();
 
   /// <summary>
+  /// Placement origin as a single <c>[x, y]</c> point in iModel spatial coordinates.
+  /// Populated whenever the element exposes <c>placement.origin</c>, regardless of
+  /// geometry source. This is the anchor used by POINT geometry mode
+  /// (origin → geolocated WGS84 → POINT). Null when no placement origin is present.
+  /// </summary>
+  public double[]? OriginPoint { get; init; }
+
+  /// <summary>
+  /// Point count for each disconnected linear segment in <see cref="IModelCoordinates"/>,
+  /// in stream order. Lets the caller split the flat coordinate list back into separate
+  /// LINESTRINGs (MULTILINESTRING) instead of merging them into one connected line.
+  /// Empty for non-linear geometry (polygon / point / bbox fallbacks).
+  /// </summary>
+  public List<int> SegmentPointCounts { get; init; } = new();
+
+  /// <summary>
   /// Values of mapped properties extracted from the loadElementProps JSON response.
   /// Keys match <c>data_segment_properties.name</c> from Core DB (case-insensitive).
   /// </summary>
@@ -49,6 +65,13 @@ public sealed class RpcIModelElement
   /// Empty when no <c>geom</c> property was present in the response.
   /// </summary>
   public List<string> GeometryTypes { get; init; } = new();
+
+  /// <summary>
+  /// The complete, unmodified element JSON exactly as returned by the iModel
+  /// <c>loadElementProps</c> RPC (geometry stream + placement + bbox + properties).
+  /// Used to dump the original geometry to disk for inspection without any conversion.
+  /// </summary>
+  public string? RawElementJson { get; init; }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -174,15 +197,20 @@ public static class ElementGeometryExtractor
   ///         caller should fall back to placement origin as POINT.</item>
   ///   <item><c>TypesFound</c> — all geometry entry type keys seen (handled and unhandled).
   ///         Unknown types are prefixed with <c>?</c>. Use for diagnostics.</item>
+  ///   <item><c>SegmentCounts</c> — point count contributed by each top-level linear entry
+  ///         (lineString / lineSegment / arc / path / pointString), in stream order.
+  ///         Lets the caller rebuild separate segments (MULTILINESTRING) instead of
+  ///         merging multiple disconnected lines into one LINESTRING. Empty for area/solid types.</item>
   /// </list>
   /// </returns>
-  public static (List<double[]> Points, bool UseFallback, bool HasBrep, List<string> TypesFound) Extract(JsonElement geomArray)
+  public static (List<double[]> Points, bool UseFallback, bool HasBrep, List<string> TypesFound, List<int> SegmentCounts) Extract(JsonElement geomArray)
   {
     if (geomArray.ValueKind != JsonValueKind.Array)
-      return (new(), true, false, new());
+      return (new(), true, false, new(), new());
 
     var points = new List<double[]>();
     var typesFound = new List<string>();
+    var segmentCounts = new List<int>();
     bool anyGeom = false;
     bool hasBrep = false;
 
@@ -193,7 +221,9 @@ public static class ElementGeometryExtractor
       if (entry.TryGetProperty("lineString", out var ls))
       {
         typesFound.Add("lineString"); anyGeom = true;
+        int before = points.Count;
         ExtractLineString(ls, points);
+        if (points.Count > before) segmentCounts.Add(points.Count - before);
       }
       else if (entry.TryGetProperty("loop", out var loop))
       {
@@ -203,7 +233,9 @@ public static class ElementGeometryExtractor
       else if (entry.TryGetProperty("arc", out var arc))
       {
         typesFound.Add("arc"); anyGeom = true;
+        int before = points.Count;
         ExtractArc(arc, points);
+        if (points.Count > before) segmentCounts.Add(points.Count - before);
       }
       else if (entry.TryGetProperty("box", out var box))
       {
@@ -224,13 +256,17 @@ public static class ElementGeometryExtractor
       {
         // Same wire format as lineString: array of [x,y,z] arrays
         typesFound.Add("pointString"); anyGeom = true;
+        int before = points.Count;
         ExtractLineString(ps, points);
+        if (points.Count > before) segmentCounts.Add(points.Count - before);
       }
       else if (entry.TryGetProperty("lineSegment", out var lseg))
       {
         // 2-point line segment: [[x1,y1,z1],[x2,y2,z2]] — common as a BRep centerline companion
         typesFound.Add("lineSegment"); anyGeom = true;
+        int before = points.Count;
         ExtractLineString(lseg, points);
+        if (points.Count > before) segmentCounts.Add(points.Count - before);
       }
       else if (entry.TryGetProperty("curveCollection", out var cc))
       {
@@ -241,7 +277,9 @@ public static class ElementGeometryExtractor
       {
         // Open curve path (sequence of connected curves) — same structure as loop/curveCollection
         typesFound.Add("path"); anyGeom = true;
+        int before = points.Count;
         ExtractLoop(path, points);
+        if (points.Count > before) segmentCounts.Add(points.Count - before);
       }
       else if (entry.TryGetProperty("brep", out _))
       {
@@ -267,7 +305,7 @@ public static class ElementGeometryExtractor
     }
 
     // useFallback when no decodable geometry was found
-    return (points, !anyGeom, hasBrep, typesFound);
+    return (points, !anyGeom, hasBrep, typesFound, segmentCounts);
   }
 
   // ── lineString: double[][] — each inner array is [x, y, z] ──────────────
@@ -457,27 +495,30 @@ public static class ElementGeometryExtractor
   /// <summary>
   /// Computes 4 world-space XY corners from placement origin + yaw + bbox extents.
   /// Used as the fallback when the geometry stream is absent or BRep-only.
+  /// 
+  /// NOTE: We normalize to axis-aligned rectangle (ignoring yaw) to ensure
+  /// geometrically similar elements produce similar polygons for medial axis extraction.
+  /// Yaw rotation causes different aspect ratios → different medial axes for same-sized features.
   /// </summary>
   public static List<double[]> ComputeBBoxCorners(
       double originX, double originY, double yawDegrees,
       double bboxLowX, double bboxLowY, double bboxHighX, double bboxHighY)
   {
-    double cos = Math.Cos(yawDegrees * Math.PI / 180.0);
-    double sin = Math.Sin(yawDegrees * Math.PI / 180.0);
+    // Normalize to axis-aligned rectangle by using min/max coordinates directly
+    // This ensures that geometrically similar elements produce identical-aspect rectangles
+    // regardless of their yaw angle, preventing medial axis extraction artifacts.
+    double minLon = originX + Math.Min(bboxLowX, bboxHighX);
+    double maxLon = originX + Math.Max(bboxLowX, bboxHighX);
+    double minLat = originY + Math.Min(bboxLowY, bboxHighY);
+    double maxLat = originY + Math.Max(bboxLowY, bboxHighY);
 
-    (double x, double y)[] local =
+    return new List<double[]>
     {
-            (bboxLowX,  bboxLowY),
-            (bboxHighX, bboxLowY),
-            (bboxHighX, bboxHighY),
-            (bboxLowX,  bboxHighY)
+            new[] { minLon, minLat },  // SW corner
+            new[] { maxLon, minLat },  // SE corner
+            new[] { maxLon, maxLat },  // NE corner
+            new[] { minLon, maxLat }   // NW corner
         };
-
-    return local.Select(c => new[]
-    {
-            originX + c.x * cos - c.y * sin,
-            originY + c.x * sin + c.y * cos
-        }).ToList();
   }
 
   // Open-curve geometry type keys: represent linear/polyline features, not closed areas.
@@ -652,7 +693,8 @@ public sealed class RpcIModelService : IDisposable
       string accessToken,
       CancellationToken ct = default,
       string? urlChangeset = null,
-      IEnumerable<string>? extractProps = null)
+      IEnumerable<string>? extractProps = null,
+      bool wantGeometry = true)
   {
     var url = BuildRpcUrl("loadElementProps", urlChangeset);
 
@@ -663,7 +705,7 @@ public sealed class RpcIModelService : IDisposable
       iModelId = _iModelId,
       changeset = new { id = _changesetId, index = _changesetIndex }
     };
-    var lOpts = new { wantGeometry = true };
+    var lOpts = new { wantGeometry };
     var body = JsonSerializer.Serialize(new object[] { lToken, elementId, lOpts });
 
     var json = await PostRpcAsync(url, body, accessToken, ct);
@@ -707,20 +749,34 @@ public sealed class RpcIModelService : IDisposable
     //   3. geom[] has brep only (no companion geometry)    → geomSource = "brep→point" (placement origin)
     //   4. geom[] unrecognised OR no geom[] + bbox present → geomSource = "bbox_fallback"
     //   5. no geom[] AND no bbox                          → coords empty → SKIPPED
+    // Placement origin is always read (cheap) so POINT geometry mode can use it
+    // regardless of how the footprint geometry was (or was not) decoded.
+    var originPoint = ReadOriginPoint(root);
+
     List<double[]> coords;
     string geomSource;
     List<string> geomTypes;
+    List<int> segCounts = new();
 
-    if (root.TryGetProperty("geom", out var geomEl)
+    if (!wantGeometry)
+    {
+      // POINT mode — the geometry stream was not requested. The placement origin is the
+      // only geometry we expose; skip all geom[]/bbox decoding for speed & payload size.
+      coords = new List<double[]>();
+      geomSource = "point\u2192origin";
+      geomTypes = new List<string>();
+    }
+    else if (root.TryGetProperty("geom", out var geomEl)
         && geomEl.ValueKind == JsonValueKind.Array
         && geomEl.GetArrayLength() > 0)
     {
-      var (points, useFallback, hasBrep, typesFound) = ElementGeometryExtractor.Extract(geomEl);
+      var (points, useFallback, hasBrep, typesFound, segmentCounts) = ElementGeometryExtractor.Extract(geomEl);
       geomTypes = typesFound;
 
       if (!useFallback && points.Count > 0)
       {
         coords = points;
+        segCounts = segmentCounts;
         // When BRep is present alongside decodable geometry, those companion entries
         // (lineString / loop / solidPrimitive / etc.) are the simplified 2D layout
         // of the solid — use them as-is; distinguish source label for visibility.
@@ -767,8 +823,11 @@ public sealed class RpcIModelService : IDisposable
       UserLabel = userLabel,
       GeometrySource = geomSource,
       IModelCoordinates = coords,
+      OriginPoint = originPoint,
+      SegmentPointCounts = segCounts,
       GeometryTypes = geomTypes,
-      Properties = props
+      Properties = props,
+      RawElementJson = root.GetRawText()
     };
   }
 
@@ -895,7 +954,7 @@ public sealed class RpcIModelService : IDisposable
     if (!hasOrigin || !hasBBox)
       return [];
 
-    // Both origin and bbox present — compute 4 oriented corners (→ POLYGON).
+    // Both origin and bbox present — compute 4 axis-aligned corners (→ POLYGON).
     return ElementGeometryExtractor.ComputeBBoxCorners(
         originX, originY, yaw, lowX, lowY, highX, highY);
   }

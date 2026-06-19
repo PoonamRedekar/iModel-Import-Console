@@ -1,0 +1,14 @@
+# Node / TypeScript build artifacts
+node_modules/
+lib/
+*.tsbuildinfo
+
+# iTwin.js local cache + downloaded briefcases (can be large)
+.cache/
+briefcases/
+
+# Output
+complete-geometry/
+
+# Local run logs
+*.log

@@ -265,6 +265,115 @@ public class CoreDbService
     }
 
     /// <summary>
+    /// VALIDATION-ONLY insert into a standalone test table (e.g.
+    /// <c>staging_import_testimodel_geometries</c>) that mirrors
+    /// <c>staging_import_feature_geometries</c> but WITHOUT a <c>feature_id</c> column.
+    /// Used to validate the geometry→centerline approach against OTHER iModels without
+    /// touching the real mapping/staging tables.
+    /// <para>
+    /// Schema-adaptive: it introspects the table's columns and only fills the ones present
+    /// (id, itwin_id, geometry_type, source_geometry, bucket_id, source_class, element_id),
+    /// so it works even if the test table differs slightly. WKT is EPSG:4326.
+    /// </para>
+    /// </summary>
+    public async Task InsertTestImodelGeometryAsync(
+        Guid iTwinId, string geometryType, string wkt,
+        short bucketId = 1, string? sourceClass = null, string? elementId = null,
+        string tableName = "staging_import_testimodel_geometries")
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+
+        // Discover which columns the table actually has (lower-cased names).
+        var cols = (await conn.QueryAsync<string>(
+            @"SELECT lower(column_name) FROM information_schema.columns
+              WHERE table_name = @t", new { t = tableName }))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (cols.Count == 0)
+            throw new InvalidOperationException(
+                $"Test table '{tableName}' not found in the staging database.");
+
+        // Build the column/value lists from whatever the table supports.
+        var names = new List<string>();
+        var values = new List<string>();
+        var p = new DynamicParameters();
+
+        if (cols.Contains("id")) { names.Add("id"); values.Add("@Id"); p.Add("Id", Guid.NewGuid()); }
+        if (cols.Contains("itwin_id")) { names.Add("itwin_id"); values.Add("@ITwinId"); p.Add("ITwinId", iTwinId); }
+        if (cols.Contains("geometry_type")) { names.Add("geometry_type"); values.Add("@GeometryType"); p.Add("GeometryType", geometryType); }
+        if (cols.Contains("source_geometry")) { names.Add("source_geometry"); values.Add("ST_SetSRID(ST_GeomFromText(@Wkt), 4326)"); p.Add("Wkt", wkt); }
+        if (cols.Contains("bucket_id")) { names.Add("bucket_id"); values.Add("@BucketId"); p.Add("BucketId", bucketId); }
+        // Optional helpful context columns if the test table has them.
+        if (cols.Contains("source_class") && sourceClass != null) { names.Add("source_class"); values.Add("@SourceClass"); p.Add("SourceClass", sourceClass); }
+        if (cols.Contains("element_id") && elementId != null) { names.Add("element_id"); values.Add("@ElementId"); p.Add("ElementId", elementId); }
+
+        if (names.Count == 0)
+            throw new InvalidOperationException(
+                $"Test table '{tableName}' has none of the expected columns.");
+
+        var sql = $"INSERT INTO {tableName} ({string.Join(", ", names)}) VALUES ({string.Join(", ", values)})";
+        await conn.ExecuteAsync(sql, p);
+    }
+
+    /// <summary>Count rows in the validation test table for an iTwin (quick verification helper).</summary>
+    public async Task<int> CountTestImodelGeometriesAsync(
+        Guid iTwinId, string tableName = "staging_import_testimodel_geometries")
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        var hasItwin = await conn.ExecuteScalarAsync<bool>(
+            @"SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                             WHERE table_name=@t AND lower(column_name)='itwin_id')",
+            new { t = tableName });
+        var sql = hasItwin
+            ? $"SELECT COUNT(*) FROM {tableName} WHERE itwin_id = @ITwinId"
+            : $"SELECT COUNT(*) FROM {tableName}";
+        return await conn.ExecuteScalarAsync<int>(sql, new { ITwinId = iTwinId });
+    }
+
+    /// <summary>Delete all validation rows for an iTwin from the test table (used by
+    /// <c>trial-validate-imodel --clear</c> to replace stale rows). Returns rows removed.</summary>
+    public async Task<int> ClearTestImodelGeometriesAsync(
+        Guid iTwinId, string tableName = "staging_import_testimodel_geometries")
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        var hasItwin = await conn.ExecuteScalarAsync<bool>(
+            @"SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                             WHERE table_name=@t AND lower(column_name)='itwin_id')",
+            new { t = tableName });
+        var sql = hasItwin
+            ? $"DELETE FROM {tableName} WHERE itwin_id = @ITwinId"
+            : $"DELETE FROM {tableName}";
+        return await conn.ExecuteAsync(sql, new { ITwinId = iTwinId });
+    }
+
+    /// <summary>One geometry-type bucket in the validation test table, with quick PostGIS sanity stats.</summary>
+    public sealed record TestImodelGeometrySummaryRow(
+        string GeometryType, int Count, double? AvgLengthMeters, int Srid, bool AllValid);
+
+    /// <summary>
+    /// Per-geometry-type summary of the validation test table for an iTwin: row count, average
+    /// length (metres, via <c>::geography</c>), SRID and whether every geometry is <c>ST_IsValid</c>.
+    /// Used by <c>trial-validate-imodel --verify</c> to confirm staged rows look correct.
+    /// </summary>
+    public async Task<IReadOnlyList<TestImodelGeometrySummaryRow>> GetTestImodelGeometrySummaryAsync(
+        Guid iTwinId, string tableName = "staging_import_testimodel_geometries")
+    {
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        var rows = await conn.QueryAsync<TestImodelGeometrySummaryRow>(
+            $@"SELECT geometry_type                                            AS GeometryType,
+                      COUNT(*)::int                                            AS Count,
+                      AVG(ST_Length(source_geometry::geography))               AS AvgLengthMeters,
+                      COALESCE(MIN(ST_SRID(source_geometry)), 0)::int          AS Srid,
+                      COALESCE(bool_and(ST_IsValid(source_geometry)), true)    AS AllValid
+               FROM {tableName}
+               WHERE itwin_id = @ITwinId
+               GROUP BY geometry_type
+               ORDER BY geometry_type",
+            new { ITwinId = iTwinId });
+        return rows.ToList();
+    }
+
+    /// <summary>
     /// Builds a concave hull POLYGON from a point cloud using PostGIS
     /// <c>ST_ConcaveHull(ST_Collect(points), targetPercent)</c> and returns its WKT.
     /// <para>
@@ -328,7 +437,8 @@ public class CoreDbService
         ComputeSpineFromPointCloudAsync(
             IReadOnlyList<(double Lon, double Lat)> pointsWgs84,
             string sfcFunc,
-            double pruneMinLength = 0.005)
+            double pruneMinLength = 0.005,
+            bool pruneTines = false)
     {
         if (pointsWgs84.Count < 3)
             return (null, null, $"Too few points ({pointsWgs84.Count}) for hull");
@@ -338,17 +448,34 @@ public class CoreDbService
         if (string.IsNullOrEmpty(hullWkt))
             return (null, null, "ST_ConcaveHull returned NULL");
 
-        // Step 2 — medial axis (straight skeleton) via PostGIS SFCGAL
-        var medialRaw = await ComputeMedialAxisFromWktAsync(hullWkt, sfcFunc, fromSrid: 4326);
+        // Step 2 — medial axis (straight skeleton) via PostGIS SFCGAL.
+        // SFCGAL throws on invalid/degenerate polygons; catch it and keep the hull so the
+        // caller can still stage a POLYGON instead of failing the whole element.
+        string? medialRaw;
+        try
+        {
+            medialRaw = await ComputeMedialAxisFromWktAsync(hullWkt, sfcFunc, fromSrid: 4326);
+        }
+        catch (Exception ex)
+        {
+            return (hullWkt, null, $"Medial axis error: {ex.Message.Split('\n')[0].Trim()}");
+        }
         if (string.IsNullOrEmpty(medialRaw))
             return (hullWkt, null, "Medial axis returned NULL");
 
         // Step 3 — BFS longest-path spine
-        var (summary, spineWkt) = LinestringSpineExtractor.ExtractSpineFromMultilineWkt(
-            medialRaw, srid: 4326, keyPrecision: 8,
-            pruneMinLength: pruneMinLength, simplifyTolerance: 0);
-
-        return (hullWkt, spineWkt, summary);
+        try
+        {
+            var (summary, spineWkt) = LinestringSpineExtractor.ExtractSpineFromMultilineWkt(
+                medialRaw, srid: 4326, keyPrecision: 8,
+                pruneMinLength: pruneMinLength, simplifyTolerance: 0,
+                pruneTines: pruneTines);
+            return (hullWkt, spineWkt, summary);
+        }
+        catch (Exception ex)
+        {
+            return (hullWkt, null, $"Spine error: {ex.Message.Split('\n')[0].Trim()}");
+        }
     }
 
     /// <summary>
@@ -410,10 +537,13 @@ public class CoreDbService
     public async Task<string> ComputeMedialAxisFromWktAsync(string polygonWkt, string funcName, int fromSrid = 4326)
     {
         await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        // ST_MakeValid repairs self-intersecting / invalid hulls (common for non-slab shapes)
+        // that SFCGAL's medial-axis function would otherwise reject. It is a no-op for already
+        // valid polygons (e.g. deck slabs), so it does not change existing behaviour.
         var sql = $@"
             SELECT ST_AsText(
                 ST_Transform(
-                    {funcName}(ST_Transform(ST_SetSRID(ST_GeomFromText(@Wkt), @FromSrid), 3857)),
+                    {funcName}(ST_Transform(ST_MakeValid(ST_SetSRID(ST_GeomFromText(@Wkt), @FromSrid)), 3857)),
                     4326
                 )
             )";

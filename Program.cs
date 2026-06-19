@@ -5,19 +5,43 @@ using iModelImportConsole.Auth;
 using iModelImportConsole.Config;
 using iModelImportConsole.Services;
 
+// ── TRIAL fast-path ──────────────────────────────────────────────────────────
+// `dotnet run -- trial-centerline [--limit 6] [--tol 0.05] [--dry-run]`
+// Processes a few Deck elements: geometry → centerline → staging, bypassing the
+// full pipeline so the result can be verified quickly in the staging table.
+if (args.Length > 0 && args[0].Equals("trial-centerline", StringComparison.OrdinalIgnoreCase))
+    return await TrialCenterlineRunner.RunAsync(args.Skip(1).ToArray());
+
+// ── VALIDATION fast-path ─────────────────────────────────────────────────────
+// `dotnet run -- trial-validate-imodel [--itwin <guid>] [--imodel <guid>] [--limit 200] [--dry-run]`
+// Validates the geometry → centerline approach on a DIFFERENT iModel, staging into the
+// standalone test table `staging_import_testimodel_geometries`. Fully isolated from the
+// real mapping/staging workflow (no Core DB mapping lookups, no property staging).
+if (args.Length > 0 && args[0].Equals("trial-validate-imodel", StringComparison.OrdinalIgnoreCase))
+    return await TrialValidateImodelRunner.RunAsync(args.Skip(1).ToArray());
+
 //  Command-line options 
 var envOption = new Option<string>("--env", () => "qa", "Environment: dev or qa");
 var limitOption = new Option<int>("--limit", () => 1000, "Max elements to load per ECClass");
+var classOption = new Option<string?>("--class", () => null, "Filter by ECClass name (e.g., Deck, Column). null = all classes");
+var geometryModeOption = new Option<string?>(
+    "--geometry-mode",
+    () => null,
+    "Geometry to stage: 'point' (placement origin → geolocated POINT, default) or " +
+    "'2d-footprint' (decode the actual element geometry → LINE / MULTILINESTRING / POLYGON). " +
+    "Falls back to Defaults:GeometryMode in appsettings, then 'point'.");
 
 var rootCommand = new RootCommand("iModel Import Console  Stage iModel data via RPC")
 {
-    envOption, limitOption
+    envOption, limitOption, classOption, geometryModeOption
 };
 
 rootCommand.SetHandler(async (context) =>
 {
     var env = context.ParseResult.GetValueForOption(envOption)!;
     var limit = context.ParseResult.GetValueForOption(limitOption);
+    var classFilter = context.ParseResult.GetValueForOption(classOption);
+    var geometryModeRaw = context.ParseResult.GetValueForOption(geometryModeOption);
     var ct = context.GetCancellationToken();
 
     //  Load config ─
@@ -40,6 +64,15 @@ rootCommand.SetHandler(async (context) =>
     var iTwinId = defaults["ITwinId"]!;
     var iModelId = defaults["IModelId"]!;
     var changesetId = defaults["ChangesetId"]!;
+
+    // Resolve geometry mode: explicit --geometry-mode wins, else Defaults:GeometryMode,
+    // else 'point'. 'point' stages the geolocated placement origin as a POINT (default);
+    // '2d-footprint' decodes the actual element geometry into LINE / POLYGON footprints.
+    var geometryMode = NormalizeGeometryMode(geometryModeRaw ?? defaults["GeometryMode"]);
+    Console.WriteLine($"  Geometry mode         : {geometryMode}" +
+        (geometryMode == "point"
+            ? "  (placement origin \u2192 POINT)"
+            : "  (decode element geometry \u2192 2D footprint)"));
 
     Console.WriteLine("");
     Console.WriteLine("       iModel Import Console  RPC Staging           ");
@@ -317,6 +350,7 @@ rootCommand.SetHandler(async (context) =>
         int totalQueried = 0, stagedCount = 0, geomStagedCount = 0;
         var geomSourceCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         {
+            ["point\u2192origin"] = 0,
             ["geom"] = 0,
             ["brep+geom"] = 0,
             ["brep\u2192bbox"] = 0,
@@ -334,6 +368,16 @@ rootCommand.SetHandler(async (context) =>
         //  Per-class processing loop 
         foreach (var (className, ctx) in stagingContexts)
         {
+            // Skip if class filter is specified and doesn't match
+            if (!string.IsNullOrEmpty(classFilter))
+            {
+                // Support partial matching: e.g., "Deck" matches "Deck", "RoadDeck", "DeckElement"
+                if (!className.Contains(classFilter, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+
             Console.WriteLine($"\n");
             Console.WriteLine($"  {ctx.Schema}.{className}");
             Console.WriteLine($"  ARS: {ctx.Segment.DisplayLabel}    {ctx.Mappings.Count} mapped properties");
@@ -367,7 +411,8 @@ rootCommand.SetHandler(async (context) =>
                     var elem = await rpcSvc.LoadElementGeometryAsync(
                         elemId, rawToken, ct,
                         urlChangeset: workingUrlCs,
-                        extractProps: ctx.ElementPropNames);
+                        extractProps: ctx.ElementPropNames,
+                        wantGeometry: geometryMode == "2d-footprint");
                     return (elemId, elem);
                 }
                 finally { sem.Release(); }
@@ -380,6 +425,7 @@ rootCommand.SetHandler(async (context) =>
                 elemResults[elemId] = elem;
                 var srcKey = elem.GeometrySource switch
                 {
+                    "point\u2192origin" => "point\u2192origin",
                     "geom" => "geom",
                     "brep+geom" => "brep+geom",
                     "brep\u2192bbox" => "brep\u2192bbox",
@@ -430,16 +476,24 @@ rootCommand.SetHandler(async (context) =>
             if (ctx.Submission == null)
             { Console.WriteLine($"  [SKIP] No feature type submission \u2014 nothing staged"); continue; }
 
-            // Batch coordinate conversion: collect all iModel coords once, convert in one call
+            // Batch coordinate conversion: collect all iModel coords once, convert in one call.
+            // POINT mode contributes a single coordinate per element (placement origin);
+            // 2D-FOOTPRINT mode contributes every decoded footprint coordinate.
             var coordsBatch = new List<(string ElemId, int PointIdx, double X, double Y, double Z)>();
             var elemCoordIndexes = new Dictionary<string, (int StartIdx, int Count)>(StringComparer.OrdinalIgnoreCase);
             int batchIdx = 0;
 
+            List<double[]> GeometrySourceCoords(RpcIModelElement e) =>
+                geometryMode == "point"
+                    ? (e.OriginPoint is { } o ? new List<double[]> { o } : new List<double[]>())
+                    : e.IModelCoordinates;
+
             foreach (var (elemId, elem) in elemResults)
             {
-                if (elem.IModelCoordinates.Count == 0) continue;
+                var srcCoords = GeometrySourceCoords(elem);
+                if (srcCoords.Count == 0) continue;
                 int startIdx = batchIdx;
-                foreach (var coord in elem.IModelCoordinates)
+                foreach (var coord in srcCoords)
                 {
                     coordsBatch.Add((elemId, batchIdx - startIdx, coord[0], coord[1], 0.0));
                     batchIdx++;
@@ -465,6 +519,26 @@ rootCommand.SetHandler(async (context) =>
                 var featureId = await coreDb.InsertStagingFeatureAsync(
                     iTwinGuid, ctx.Submission.Id, ctx.Submission.BucketId);
                 stagedCount++;
+
+                // ─── TESTING: dump the RAW iModel element geometry (no conversion) ───
+                // One JSON file per element containing the original loadElementProps payload
+                // exactly as returned by iModel (geometry stream + placement + bbox).
+                // Only meaningful in 2D-FOOTPRINT mode — POINT mode never requests the stream.
+                if (geometryMode == "2d-footprint" && !string.IsNullOrEmpty(elem.RawElementJson))
+                {
+                    try
+                    {
+                        var safeClass = string.Join("_", className.Split(Path.GetInvalidFileNameChars()));
+                        var safeId = string.Join("_", elementId.Split(Path.GetInvalidFileNameChars()));
+                        var rawDir = Path.Combine(Directory.GetCurrentDirectory(), "raw-geometry", safeClass);
+                        Directory.CreateDirectory(rawDir);
+                        await File.WriteAllTextAsync(Path.Combine(rawDir, $"{safeId}.json"), elem.RawElementJson, ct);
+                    }
+                    catch (Exception exDump)
+                    {
+                        Console.WriteLine($"  [WARN] Could not write raw geometry JSON for {elementId}: {exDump.Message}");
+                    }
+                }
 
                 aspectData.TryGetValue(elementId, out var aspectProps);
 
@@ -495,73 +569,210 @@ rootCommand.SetHandler(async (context) =>
                 {
                     string wkt, geomType;
                     bool isLinear = ElementGeometryExtractor.IsLinear(elem.GeometryTypes, elem.GeometrySource);
+                    Console.WriteLine($"  Geometry source       : {elem.GeometrySource}");
 
-                    if (validPts.Count == 1)
+                    if (geometryMode == "point")
+                    {
+                        // POINT mode: stage the geolocated placement origin as a POINT.
+                        wkt = $"POINT({validPts[0].Lon.ToString("F8", invCulture)} {validPts[0].Lat.ToString("F8", invCulture)})";
+                        geomType = "POINT";
+                    }
+                    else if (validPts.Count == 1)
                     {
                         wkt = $"POINT({validPts[0].Lon.ToString("F8", invCulture)} {validPts[0].Lat.ToString("F8", invCulture)})";
                         geomType = "POINT";
                     }
                     else if (isLinear)
                     {
-                        var coords2 = validPts
-                            .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}");
-                        wkt = $"LINESTRING({string.Join(", ", coords2)})";
-                        geomType = "LINE";
+                        // LINEAR geometry (lineString / lineSegment / arc / path).
+                        // Preserve disconnected segments as MULTILINESTRING instead of merging
+                        // them into one connected LINESTRING (which made alignments appear joined).
+                        // SegmentPointCounts records how many points belong to each original segment.
+                        var segCounts = elem.SegmentPointCounts;
+                        bool canSplit = segCounts.Count > 1 && segCounts.Sum() == validPts.Count;
+
+                        if (canSplit)
+                        {
+                            // Build one LINESTRING part per original segment, preserving gaps
+                            var lineParts = new List<string>();
+                            int offset = 0;
+                            foreach (var cnt in segCounts)
+                            {
+                                if (cnt >= 2)
+                                {
+                                    var segCoords = validPts
+                                        .Skip(offset).Take(cnt)
+                                        .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}");
+                                    lineParts.Add($"({string.Join(", ", segCoords)})");
+                                }
+                                offset += cnt;
+                            }
+
+                            if (lineParts.Count > 1)
+                            {
+                                wkt = $"MULTILINESTRING({string.Join(", ", lineParts)})";
+                                geomType = "LINE";
+                                Console.WriteLine($"  [MULTI] {lineParts.Count} separate segment(s) preserved (MULTILINESTRING)");
+                            }
+                            else if (lineParts.Count == 1)
+                            {
+                                wkt = $"LINESTRING{lineParts[0]}";
+                                geomType = "LINE";
+                            }
+                            else
+                            {
+                                // No segment had 2+ points — nothing valid to stage
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            // Single segment (or counts unavailable) — one connected LINESTRING
+                            var coords2 = validPts
+                                .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}");
+                            wkt = $"LINESTRING({string.Join(", ", coords2)})";
+                            geomType = "LINE";
+                        }
                     }
                     else
                     {
-                        // POLYGON → medial axis via PostGIS SFCGAL → spine via BFS
-                        var ring = validPts
-                            .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}")
-                            .ToList();
-                        ring.Add(ring[0]);  // close the ring
-                        var polygonWkt = $"POLYGON(({string.Join(", ", ring)}))";
-                        
-                        try
+                        // ─── TESTING MODE: stage the RAW iModel polygon footprint as-is ───
+                        // All geometry "conversion" (bbox → centerline, polygon → medial-axis → spine)
+                        // is commented out below so the unprocessed iModel shape can be inspected
+                        // directly on the map. Re-enable the block to restore centerline extraction.
+                        if (validPts.Count >= 3)
                         {
-                            // Step 1: Compute medial axis via PostGIS SFCGAL function
-                            var medialAxisWkt = await coreDb.ComputeMedialAxisFromWktAsync(
-                                polygonWkt, sfcgalFunc, fromSrid: 4326);
+                            var ring = validPts
+                                .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}")
+                                .ToList();
+                            if (ring[0] != ring[^1]) ring.Add(ring[0]);  // close the ring
+                            wkt = $"POLYGON(({string.Join(", ", ring)}))";
+                            geomType = "POLYGON";
+                            Console.WriteLine($"  [RAW] Polygon staged as-is ({validPts.Count} pts) — conversion disabled");
+                        }
+                        else
+                        {
+                            // Fewer than 3 points and not flagged linear — stage a raw LINESTRING
+                            var coords2 = validPts
+                                .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}");
+                            wkt = $"LINESTRING({string.Join(", ", coords2)})";
+                            geomType = "LINE";
+                            Console.WriteLine($"  [RAW] Raw linestring staged as-is — conversion disabled");
+                        }
+
+                        /* ═══════ ORIGINAL GEOMETRY CONVERSION — DISABLED FOR TESTING ═══════
+                        // POLYGON geometry - for bbox-derived polygons, calculate centerline directly
+                        // For other polygons, use medial axis extraction
+                        
+                        // For bbox-derived polygons (typically 4 points), calculate centerline directly
+                        // This is much simpler and more stable than medial axis extraction
+                        if (elem.GeometrySource == "brep→bbox" && validPts.Count == 4)
+                        {
+                            // Normalize to axis-aligned bounding box in WGS84
+                            double minLon = validPts.Min(p => p.Lon);
+                            double maxLon = validPts.Max(p => p.Lon);
+                            double minLat = validPts.Min(p => p.Lat);
+                            double maxLat = validPts.Max(p => p.Lat);
                             
-                            // Step 2: MULTILINESTRING (medial axis) → BFS spine (no pruning — elements are metres-scale)
-                            var (spineSummary, spineWkt) = LinestringSpineExtractor.ExtractSpineFromMultilineWkt(
-                                medialAxisWkt, srid: 4326, keyPrecision: 8,
-                                pruneMinLength: 0, simplifyTolerance: 0);
-
-                            if (string.IsNullOrEmpty(spineWkt))
+                            double centerLon = (minLon + maxLon) / 2.0;
+                            double centerLat = (minLat + maxLat) / 2.0;
+                            
+                            double lonSpan = maxLon - minLon;
+                            double latSpan = maxLat - minLat;
+                            
+                            // Determine if bbox is wider or taller
+                            // Create centerline along the longer dimension
+                            string spineWkt;
+                            double spineLengthKm;
+                            
+                            if (lonSpan >= latSpan)
                             {
-                                // Spine extraction failed (degenerate geometry) — skip staging
-                                continue;
+                                // Wider than tall - centerline runs E-W
+                                spineWkt = $"LINESTRING({minLon.ToString("F8", invCulture)} {centerLat.ToString("F8", invCulture)}, {maxLon.ToString("F8", invCulture)} {centerLat.ToString("F8", invCulture)})";
+                                // Calculate geodetic distance
+                                spineLengthKm = CalculateGeodesticDistance(minLon, centerLat, maxLon, centerLat);
                             }
-
-                            // Check if spine is degenerate (zero-length) — extract first point and use as POINT geometry
-                            if (spineSummary.Contains("0.00 km") || spineSummary.Contains("0.0 km"))
+                            else
                             {
-                                // Extract first coordinate from LINESTRING((lon lat, lon lat))
-                                var match = System.Text.RegularExpressions.Regex.Match(spineWkt, @"LINESTRING\s*\(\s*([\d.\-]+)\s+([\d.\-]+)");
-                                if (match.Success && double.TryParse(match.Groups[1].Value, out var pointLon) &&
-                                    double.TryParse(match.Groups[2].Value, out var pointLat))
+                                // Taller than wide - centerline runs N-S
+                                spineWkt = $"LINESTRING({centerLon.ToString("F8", invCulture)} {minLat.ToString("F8", invCulture)}, {centerLon.ToString("F8", invCulture)} {maxLat.ToString("F8", invCulture)})";
+                                // Calculate geodetic distance
+                                spineLengthKm = CalculateGeodesticDistance(centerLon, minLat, centerLon, maxLat);
+                            }
+                            
+                            Console.WriteLine($"  [BBOX] Centerline calculation (axis-aligned bbox)");
+                            Console.WriteLine($"  Spine length           : {spineLengthKm:F2} km");
+                            Console.WriteLine($"  Spine WKT              : {spineWkt}");
+                            
+                            wkt = spineWkt;
+                            geomType = "LINE";
+                        }
+                        else
+                        {
+                            // Other polygon types - use original medial axis pipeline
+                            List<(double Lon, double Lat)> polyPts = validPts;
+                            if (validPts.Count >= 3)
+                            {
+                                var ring = polyPts
+                                    .Select(p => $"{p.Lon.ToString("F8", invCulture)} {p.Lat.ToString("F8", invCulture)}")
+                                    .ToList();
+                                ring.Add(ring[0]);  // close the ring
+                                var polygonWkt = $"POLYGON(({string.Join(", ", ring)}))";
+                                Console.WriteLine($"  Polygon WKT            : {polygonWkt}");
+                                
+                                try
                                 {
-                                    wkt = $"POINT({pointLon.ToString("F8", invCulture)} {pointLat.ToString("F8", invCulture)})";
-                                    geomType = "POINT";
+                                    // Step 1: Compute medial axis via PostGIS SFCGAL function
+                                    var medialAxisWkt = await coreDb.ComputeMedialAxisFromWktAsync(
+                                        polygonWkt, sfcgalFunc, fromSrid: 4326);
+                                    
+                                    // Step 2: MULTILINESTRING (medial axis) → BFS spine (no pruning — elements are metres-scale)
+                                    var (spineSummary, spineWkt2) = LinestringSpineExtractor.ExtractSpineFromMultilineWkt(
+                                        medialAxisWkt, srid: 4326, keyPrecision: 8,
+                                        pruneMinLength: 0, simplifyTolerance: 0);
+
+                                    if (string.IsNullOrEmpty(spineWkt2))
+                                    {
+                                        // Spine extraction failed (degenerate geometry) — skip staging
+                                        continue;
+                                    }
+
+                                    // Check if spine is degenerate (zero-length) — extract first point and use as POINT geometry
+                                    if (spineSummary.Contains("0.00 km") || spineSummary.Contains("0.0 km"))
+                                    {
+                                        // Extract first coordinate from LINESTRING((lon lat, lon lat))
+                                        var match = System.Text.RegularExpressions.Regex.Match(spineWkt2, @"LINESTRING\s*\(\s*([\d.\-]+)\s+([\d.\-]+)");
+                                        if (match.Success && double.TryParse(match.Groups[1].Value, out var pointLon) &&
+                                            double.TryParse(match.Groups[2].Value, out var pointLat))
+                                        {
+                                            wkt = $"POINT({pointLon.ToString("F8", invCulture)} {pointLat.ToString("F8", invCulture)})";
+                                            geomType = "POINT";
+                                        }
+                                        else
+                                        {
+                                            // Could not extract point - skip
+                                            continue;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        wkt = spineWkt2;
+                                        geomType = "LINE";
+                                    }
                                 }
-                                else
+                                catch (Exception ex)
                                 {
-                                    // Failed to extract point — skip
+                                    Console.WriteLine($"  [ERROR] Medial axis extraction failed: {ex.Message}");
                                     continue;
                                 }
                             }
                             else
                             {
-                                wkt = spineWkt;
-                                geomType = "LINE";
+                                // Invalid polygon - skip
+                                continue;
                             }
                         }
-                        catch (Exception spineEx)
-                        {
-                            Console.WriteLine($"  [{elementId}] polygon→medial-axis→spine extraction failed: {spineEx.Message}");
-                            continue;
-                        }
+                        ═══════════════════════════════════════════════════════════════════ */
                     }
 
                     await coreDb.InsertStagingFeatureGeometryAsync(
@@ -581,7 +792,9 @@ rootCommand.SetHandler(async (context) =>
         Console.WriteLine($"  Changeset index       : {changesetIndex}");
         Console.WriteLine($"  Mapped classes        : {allMappedClassNames.Count}");
         Console.WriteLine($"  Elements queried      : {totalQueried}");
+        Console.WriteLine($"  Geometry mode         : {geometryMode}");
         Console.WriteLine($"  Geometry breakdown    :");
+        Console.WriteLine($"    point\u2192origin       : {geomSourceCounts["point\u2192origin"]}");
         Console.WriteLine($"    geom (stream)       : {geomSourceCounts["geom"]}");
         Console.WriteLine($"    brep+geom           : {geomSourceCounts["brep+geom"]}");
         Console.WriteLine($"    brep\u2192bbox          : {geomSourceCounts["brep\u2192bbox"]}");
@@ -600,3 +813,33 @@ rootCommand.SetHandler(async (context) =>
 });
 
 return await rootCommand.InvokeAsync(args);
+
+// ─── Helper: normalize the --geometry-mode / Defaults:GeometryMode value ───
+// Accepts a few friendly spellings; anything unrecognised (including null) → "point".
+static string NormalizeGeometryMode(string? raw)
+{
+    var v = (raw ?? "").Trim().ToLowerInvariant();
+    return v is "2d-footprint" or "2dfootprint" or "footprint" or "2d"
+        ? "2d-footprint"
+        : "point";
+}
+
+// ─── Helper method: Calculate geodetic distance using Haversine formula ───
+// NOTE: Temporarily unused while geometry conversion is disabled for testing.
+// Kept intact (warning suppressed) so it's ready when the conversion block is re-enabled.
+#pragma warning disable CS8321 // Local function is declared but never used
+static double CalculateGeodesticDistance(double lon1, double lat1, double lon2, double lat2)
+{
+    const double EarthRadiusKm = 6371.0;
+    const double DegreesToRadians = Math.PI / 180.0;
+
+    double dLon = (lon2 - lon1) * DegreesToRadians;
+    double dLat = (lat2 - lat1) * DegreesToRadians;
+
+    double a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2) +
+               Math.Cos(lat1 * DegreesToRadians) * Math.Cos(lat2 * DegreesToRadians) *
+               Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
+    double c = 2 * Math.Asin(Math.Sqrt(a));
+    return EarthRadiusKm * c;
+}
+#pragma warning restore CS8321

@@ -53,7 +53,7 @@ public static class LinestringSpineExtractor
         Console.WriteLine("──────────────────────────────────────────────────────────");
 
         // ── Read files ────────────────────────────────────────────────────────
-        var mlWkt  = File.ReadAllText(multistringWktPath).Trim();
+        var mlWkt = File.ReadAllText(multistringWktPath).Trim();
         var polyWkt = File.ReadAllText(polygonWktPath).Trim();
 
         Console.WriteLine($"  Multilinestring file : {Path.GetFileName(multistringWktPath)}");
@@ -70,8 +70,8 @@ public static class LinestringSpineExtractor
         MultiLineString ml = mlGeom switch
         {
             MultiLineString m => m,
-            LineString ls     => Gf.CreateMultiLineString(new[] { ls }),
-            _                 => throw new InvalidOperationException(
+            LineString ls => Gf.CreateMultiLineString(new[] { ls }),
+            _ => throw new InvalidOperationException(
                                      $"Expected MULTILINESTRING, got {mlGeom.GeometryType}.")
         };
 
@@ -80,9 +80,9 @@ public static class LinestringSpineExtractor
 
         Polygon polygon = polyGeom switch
         {
-            Polygon p       => p,
+            Polygon p => p,
             MultiPolygon mp => (Polygon)mp.GetGeometryN(0),
-            _               => throw new InvalidOperationException(
+            _ => throw new InvalidOperationException(
                                    $"Expected POLYGON, got {polyGeom.GeometryType}.")
         };
 
@@ -100,7 +100,7 @@ public static class LinestringSpineExtractor
         // ── 2. Build coordinate-level adjacency graph ─────────────────────────
         //  Every vertex in every merged line is a node.
         //  Consecutive vertices in a merged line form a graph edge.
-        var adj       = new Dictionary<string, HashSet<string>>();
+        var adj = new Dictionary<string, HashSet<string>>();
         var coordById = new Dictionary<string, Coordinate>();
 
         void EnsureNode(Coordinate c)
@@ -164,7 +164,7 @@ public static class LinestringSpineExtractor
         Console.WriteLine($"  Spine endpoint dist  : {bestDist:F0} m");
 
         // ── 5. BFS from endA → endB ───────────────────────────────────────────
-        var prev  = new Dictionary<string, string?> { [endA] = null };
+        var prev = new Dictionary<string, string?> { [endA] = null };
         var queue = new Queue<string>();
         queue.Enqueue(endA);
         bool found = false;
@@ -295,12 +295,12 @@ public static class LinestringSpineExtractor
     {
         return geom switch
         {
-            Point pt          => PointJson(pt.Coordinate),
-            LineString ls     => $"{{ \"type\": \"LineString\", \"coordinates\": [{CoordSeqJson(ls.Coordinates)}] }}",
+            Point pt => PointJson(pt.Coordinate),
+            LineString ls => $"{{ \"type\": \"LineString\", \"coordinates\": [{CoordSeqJson(ls.Coordinates)}] }}",
             MultiLineString m => MultiLineStringJson(m),
-            Polygon p         => PolygonJson(p),
-            MultiPolygon mp   => MultiPolygonJson(mp),
-            _                 => "null"
+            Polygon p => PolygonJson(p),
+            MultiPolygon mp => MultiPolygonJson(mp),
+            _ => "null"
         };
     }
 
@@ -375,7 +375,8 @@ public static class LinestringSpineExtractor
     /// </param>
     public static (string Summary, string SpineWkt) ExtractSpineFromMultilineWkt(
         string multilineWkt, int srid = 3857, int keyPrecision = 1,
-        double pruneMinLength = 0.0, double simplifyTolerance = 0.0)
+        double pruneMinLength = 0.0, double simplifyTolerance = 0.0,
+        bool pruneTines = false)
     {
         var gf = srid == 3857
             ? new GeometryFactory(new PrecisionModel(1_000.0), srid)
@@ -394,12 +395,13 @@ public static class LinestringSpineExtractor
         MultiLineString ml = mlGeom switch
         {
             MultiLineString m => m,
-            LineString ls     => gf.CreateMultiLineString(new[] { ls }),
-            _                 => throw new InvalidOperationException(
+            LineString ls => gf.CreateMultiLineString(new[] { ls }),
+            _ => throw new InvalidOperationException(
                                      $"Expected MULTILINESTRING, got {mlGeom.GeometryType}.")
         };
 
         Console.WriteLine($"  Raw skeleton segments  : {ml.NumGeometries}");
+        Console.WriteLine($"  Medial axis WKT        : {new WKTWriter { OutputOrdinates = Ordinates.XY }.Write(ml)}");
 
         // LineMerger
         var merger = new LineMerger();
@@ -420,7 +422,7 @@ public static class LinestringSpineExtractor
         }
 
         // Adjacency graph
-        var adj       = new Dictionary<string, HashSet<string>>();
+        var adj = new Dictionary<string, HashSet<string>>();
         var coordById = new Dictionary<string, Coordinate>();
 
         void EnsureNode(Coordinate c)
@@ -489,6 +491,29 @@ public static class LinestringSpineExtractor
             }
         }
 
+        // ── Trim end "corner tines" so the centerline ends straight (no diagonal hook) ──
+        // The medial axis of a blunt-ended footprint (e.g. a bridge Deck) forks toward the two
+        // end corners; the longest leaf-to-leaf path would otherwise hook diagonally into a
+        // corner and render as a curved end. Trim those short tines — capped at half the
+        // farthest-leaf span so genuine long branches survive — leaving a clean central trunk.
+        if (pruneTines)
+        {
+            var preLeaves = adj.Where(kv => kv.Value.Count == 1).Select(kv => kv.Key).ToList();
+            if (preLeaves.Count < 2) preLeaves = adj.Keys.ToList();
+            double farthest = 0;
+            for (int i = 0; i < preLeaves.Count; i++)
+                for (int j = i + 1; j < preLeaves.Count; j++)
+                {
+                    double d = coordById[preLeaves[i]].Distance(coordById[preLeaves[j]]);
+                    if (d > farthest) farthest = d;
+                }
+            if (farthest > 0)
+            {
+                Console.WriteLine($"  Trimming end tines (cap {0.5 * farthest:G6})...");
+                PruneTinesToTrunk(adj, coordById, 0.5 * farthest);
+            }
+        }
+
         // Leaf nodes
         var leaves = adj.Where(kv => kv.Value.Count == 1).Select(kv => kv.Key).ToList();
         Console.WriteLine($"  Leaf nodes             : {leaves.Count}");
@@ -509,7 +534,7 @@ public static class LinestringSpineExtractor
         Console.WriteLine($"  Endpoint distance      : {distStr}  ({distKm:F1} km approx)");
 
         // BFS
-        var prev  = new Dictionary<string, string?> { [endA] = null };
+        var prev = new Dictionary<string, string?> { [endA] = null };
         var queue = new Queue<string>();
         queue.Enqueue(endA);
         bool found = false;
@@ -540,6 +565,25 @@ public static class LinestringSpineExtractor
             spine = gf.CreateLineString(pathCoords.ToArray());
         }
 
+        // ── Straighten end hooks (deck blunt-end medial-axis artifact) ────────
+        // The medial axis of a blunt-ended footprint bends toward an end corner, so the BFS
+        // longest path can finish with a short, sharply-angled "hook" even though LineMerger
+        // fused it into one degree-2 path (no graph branch for PruneTines to catch). Trim end
+        // vertices whose segment turns sharply versus the next interior segment — this removes
+        // the corner hook while preserving gradual, genuine centerline curvature.
+        if (pruneTines && spine.NumPoints > 3)
+        {
+            var deburred = DeburrSpineEnds(spine.Coordinates, cornerDeg: 18.0, isDegrees: srid != 3857);
+            if (deburred.Length >= 2 &&
+                (deburred.Length != spine.NumPoints ||
+                 !deburred[0].Equals2D(spine.Coordinates[0]) ||
+                 !deburred[^1].Equals2D(spine.Coordinates[^1])))
+            {
+                Console.WriteLine($"  After end-straighten   : {deburred.Length} vertices (was {spine.NumPoints})");
+                spine = gf.CreateLineString(deburred);
+            }
+        }
+
         // ── Douglas-Peucker simplification ────────────────────────────────────
         if (simplifyTolerance > 0)
         {
@@ -551,8 +595,26 @@ public static class LinestringSpineExtractor
             }
         }
 
-        double spineLenKm = srid == 3857 ? spine.Length / 1000.0 : spine.Length * 111.0;
+        double spineLenKm;
+        if (srid == 3857)
+        {
+            // EPSG:3857 (Web Mercator) – coordinates in meters
+            spineLenKm = spine.Length / 1000.0;
+        }
+        else if (srid == 4326)
+        {
+            // EPSG:4326 (WGS84) – coordinates in degrees
+            // Calculate geodetic distance using Haversine formula (more accurate than * 111)
+            spineLenKm = CalculateGeodesticLength(spine);
+        }
+        else
+        {
+            // Unknown SRID – assume meters
+            spineLenKm = spine.Length / 1000.0;
+        }
+
         Console.WriteLine($"  Spine vertices         : {spine.NumPoints}");
+        Console.WriteLine($"  Spine WKT              : {new WKTWriter { OutputOrdinates = Ordinates.XY }.Write(spine)}");
         Console.WriteLine($"  Spine length           : {spineLenKm:F2} km");
 
         return ($"Spine: {spine.NumPoints} vertices, {spineLenKm:F2} km",
@@ -577,7 +639,7 @@ public static class LinestringSpineExtractor
         double minLength)
     {
         bool changed = true;
-        int  totalRemoved = 0;
+        int totalRemoved = 0;
 
         while (changed)
         {
@@ -593,7 +655,7 @@ public static class LinestringSpineExtractor
                 // Trace branch nodes from leaf toward nearest junction
                 var branch = new List<string>();
                 double branchLen = 0;
-                var cur  = leaf;
+                var cur = leaf;
                 string? prev = null;
 
                 while (adj.ContainsKey(cur))
@@ -607,7 +669,7 @@ public static class LinestringSpineExtractor
                     if (adj[next].Count != 2)
                         break;          // reached junction or another leaf — stop, keep 'next'
                     prev = cur;
-                    cur  = next;
+                    cur = next;
                 }
 
                 if (branchLen >= minLength) continue;
@@ -629,6 +691,186 @@ public static class LinestringSpineExtractor
         Console.WriteLine($"  After pruning          : {adj.Count} nodes, " +
                           $"{adj.Values.Sum(n => n.Count) / 2} edges " +
                           $"(removed {totalRemoved} stub nodes)");
+    }
+
+    /// <summary>
+    /// Trims the short "corner tines" the medial axis grows at each blunt end of a roughly
+    /// rectangular footprint (e.g. a bridge Deck), which otherwise make the BFS longest-path hook
+    /// diagonally into a corner and produce a curved end instead of a straight centerline.
+    ///
+    /// Iteratively removes the SHORTEST leaf→junction branch while more than two leaves remain,
+    /// but never removes a branch longer than <paramref name="maxTineLength"/> (so genuine long
+    /// branches in a real network are preserved). For a caterpillar-shaped deck skeleton this
+    /// reduces the graph to its two end-junctions joined by the clean central trunk.
+    /// </summary>
+    private static void PruneTinesToTrunk(
+        Dictionary<string, HashSet<string>> adj,
+        Dictionary<string, Coordinate> coordById,
+        double maxTineLength)
+    {
+        // Trace a leaf's branch (chain of degree-2 nodes) to the nearest junction,
+        // returning the ordered chain nodes (excluding the junction) and its length.
+        (List<string> nodes, double len) TraceBranch(string leaf)
+        {
+            var nodes = new List<string>();
+            double len = 0;
+            var cur = leaf;
+            string? prev = null;
+            while (adj.ContainsKey(cur))
+            {
+                nodes.Add(cur);
+                var neighbors = adj[cur].Where(n => n != prev).ToList();
+                if (neighbors.Count == 0) break;
+                var next = neighbors[0];
+                if (!adj.ContainsKey(next)) break;
+                len += coordById[cur].Distance(coordById[next]);
+                if (adj[next].Count != 2) break; // reached junction or another leaf — stop
+                prev = cur; cur = next;
+            }
+            return (nodes, len);
+        }
+
+        int removed = 0;
+        while (true)
+        {
+            var leaves = adj.Where(kv => kv.Value.Count == 1).Select(kv => kv.Key).ToList();
+            if (leaves.Count <= 2) break;
+
+            // Find the shortest leaf branch.
+            List<string>? shortNodes = null;
+            double shortLen = double.MaxValue;
+            foreach (var leaf in leaves)
+            {
+                if (!adj.ContainsKey(leaf) || adj[leaf].Count != 1) continue;
+                var (nodes, len) = TraceBranch(leaf);
+                if (len < shortLen) { shortLen = len; shortNodes = nodes; }
+            }
+
+            if (shortNodes is null) break;
+            if (shortLen >= maxTineLength) break; // remaining branches are all "real" — stop
+
+            // Remove the shortest branch's chain nodes, keeping the junction.
+            foreach (var node in shortNodes)
+            {
+                if (!adj.ContainsKey(node)) continue;
+                foreach (var nb in adj[node].ToList())
+                    if (adj.ContainsKey(nb)) adj[nb].Remove(node);
+                adj.Remove(node);
+                coordById.Remove(node);
+            }
+            removed += shortNodes.Count;
+        }
+
+        Console.WriteLine($"  After tine-trim        : {adj.Count} nodes, " +
+                          $"{adj.Values.Sum(n => n.Count) / 2} edges (removed {removed} tine nodes)");
+    }
+
+    /// <summary>
+    /// Straightens each END of a finished spine so a bridge Deck (or any blunt-ended footprint)
+    /// gets a clean centerline instead of a diagonal "hook". The medial axis forks toward the two
+    /// end corners, so after LineMerge the BFS longest-path usually ends with a short, roughly
+    /// STRAIGHT tail that meets the trunk at a sharp corner. Because the tail's own internal turns
+    /// are near zero, a simple neighbour-angle test misses it — the sharp corner is at the tail's
+    /// INNER end, not at the very tip.
+    ///
+    /// For each end we therefore find the FIRST sharp corner (turn &gt; <paramref name="cornerDeg"/>)
+    /// lying within the outer third of the polyline; everything outside that corner is the fork
+    /// tail. The tail is replaced by a single point — the original end-tip PROJECTED onto the trunk
+    /// line — so the centerline stays full-length but its end is collinear with the trunk (no hook).
+    /// Gentle genuine curvature (per-vertex turns of a few degrees) and corners in the middle of the
+    /// deck are left untouched.
+    /// </summary>
+    /// <param name="pts">Ordered spine coordinates.</param>
+    /// <param name="cornerDeg">Turn angle (deg) marking the tail→trunk corner. ≈18° cleanly
+    ///   separates artifact corners (typically 25–45°) from real curvature (&lt;5°/vertex).</param>
+    /// <param name="isDegrees">True for EPSG:4326: longitude is scaled by cos(lat) so geometry is
+    ///   measured in true (metric) space rather than distorted degree space.</param>
+    private static Coordinate[] DeburrSpineEnds(Coordinate[] pts, double cornerDeg, bool isDegrees)
+    {
+        if (pts.Length <= 3) return pts;
+
+        double scale = 1.0;
+        if (isDegrees)
+        {
+            double meanLatDeg = pts.Average(p => p.Y);
+            scale = Math.Max(0.01, Math.Cos(meanLatDeg * Math.PI / 180.0));
+        }
+
+        // Clean the front end, mirror to clean the back end, mirror back.
+        var work = TrimForkTail(pts.ToList(), cornerDeg, scale);
+        work.Reverse();
+        work = TrimForkTail(work, cornerDeg, scale);
+        work.Reverse();
+        return work.ToArray();
+    }
+
+    /// <summary>
+    /// Removes the fork "tail" at the FRONT (index 0) of a spine, replacing it with the front-tip
+    /// projected onto the trunk line so the end becomes collinear with the trunk. Returns the input
+    /// unchanged when no near-end corner is found. <paramref name="scale"/> multiplies X (longitude)
+    /// so distance/angle maths are isotropic; the synthesized point is converted back by dividing X.
+    /// </summary>
+    private static List<Coordinate> TrimForkTail(List<Coordinate> p, double cornerDeg, double scale)
+    {
+        int n = p.Count;
+        if (n <= 3) return p;
+
+        double X(int i) => p[i].X * scale;
+        double Y(int i) => p[i].Y;
+        (double x, double y)? Unit(int a, int b)
+        {
+            double dx = X(b) - X(a), dy = Y(b) - Y(a);
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            return len < 1e-12 ? null : (dx / len, dy / len);
+        }
+        double Seg(int a, int b)
+        {
+            double dx = X(b) - X(a), dy = Y(b) - Y(a);
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+        double TurnDeg(int i)
+        {
+            var d1 = Unit(i - 1, i); var d2 = Unit(i, i + 1);
+            if (d1 is null || d2 is null) return 0.0;
+            double dot = Math.Max(-1.0, Math.Min(1.0, d1.Value.x * d2.Value.x + d1.Value.y * d2.Value.y));
+            return Math.Acos(dot) * 180.0 / Math.PI;
+        }
+
+        double total = 0; for (int i = 1; i < n; i++) total += Seg(i - 1, i);
+        if (total <= 0) return p;
+        // Outer-zone cap: the fork tail is always the SHORTER side of its corner, so allow it to
+        // reach up to ~45% of the length (covers stubby decks where one tail is a single long
+        // segment) while still refusing to "straighten" a genuine bend at/after the mid-point.
+        double endZone = 0.45 * total;
+
+        // First sharp corner within the front end-zone marks the inner end of the fork tail.
+        int c = -1; double cum = 0;
+        for (int i = 1; i < n - 1; i++)
+        {
+            cum += Seg(i - 1, i);
+            if (cum > endZone) break;
+            if (TurnDeg(i) > cornerDeg) { c = i; break; }
+        }
+        if (c < 1) return p;                 // no near-end corner → nothing to straighten
+
+        var d = Unit(c, c + 1);
+        if (d is null) return p;
+
+        // Project the original front tip (index 0) onto the trunk line through p[c] along d.
+        double px = X(0) - X(c), py = Y(0) - Y(c);
+        double t = px * d.Value.x + py * d.Value.y;
+
+        var result = new List<Coordinate>(n);
+        if (t < 0)
+        {
+            // Tip lies "behind" the trunk → replace tail with a collinear straight stub of equal reach.
+            double nx = X(c) + t * d.Value.x;
+            double ny = Y(c) + t * d.Value.y;
+            result.Add(new Coordinate(nx / scale, ny));
+        }
+        // else (degenerate: tip ahead of trunk) → simply drop the tail with no stub.
+        for (int i = c; i < n; i++) result.Add(p[i]);
+        return result.Count >= 2 ? result : p;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -674,14 +916,14 @@ public static class LinestringSpineExtractor
 
         var polygon = parsed switch
         {
-            Polygon p       => p,
+            Polygon p => p,
             MultiPolygon mp => (Polygon)mp.GetGeometryN(0),
-            _               => throw new InvalidOperationException(
+            _ => throw new InvalidOperationException(
                                    $"Expected POLYGON, got {parsed.GeometryType}.")
         };
 
         var ring = polygon.ExteriorRing.Coordinates;
-        int n    = ring.Length - 1; // unique vertices (ring[0] == ring[last])
+        int n = ring.Length - 1; // unique vertices (ring[0] == ring[last])
 
         // Build WKT string directly — no GeometryFactory, no precision snapping.
         // G17 preserves the full double round-trip value.
@@ -733,12 +975,46 @@ public static class LinestringSpineExtractor
         return new WKTWriter().Write(geom);
     }
 
+    /// <summary>
+    /// Calculate geodetic distance (Haversine formula) for a LINESTRING in EPSG:4326 (WGS84 degrees).
+    /// </summary>
+    /// <param name="lineString">LINESTRING geometry with coordinates in degrees (lon, lat)</param>
+    /// <returns>Total distance in kilometers</returns>
+    private static double CalculateGeodesticLength(LineString lineString)
+    {
+        const double EarthRadiusKm = 6371.0;
+        const double DegreesToRadians = Math.PI / 180.0;
+
+        double totalDistanceKm = 0.0;
+        var coords = lineString.Coordinates;
+
+        for (int i = 0; i < coords.Length - 1; i++)
+        {
+            double lon1 = coords[i].X * DegreesToRadians;
+            double lat1 = coords[i].Y * DegreesToRadians;
+            double lon2 = coords[i + 1].X * DegreesToRadians;
+            double lat2 = coords[i + 1].Y * DegreesToRadians;
+
+            double dLon = lon2 - lon1;
+            double dLat = lat2 - lat1;
+
+            // Haversine formula
+            double a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2) +
+                       Math.Cos(lat1) * Math.Cos(lat2) *
+                       Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
+            double c = 2 * Math.Asin(Math.Sqrt(a));
+            totalDistanceKm += EarthRadiusKm * c;
+        }
+
+        return totalDistanceKm;
+    }
+
     /// <summary>NTS coordinate-sequence filter that converts EPSG:3857 → EPSG:4326 in-place.</summary>
     private sealed class WebMercatorToWgs84Filter : NetTopologySuite.Geometries.ICoordinateSequenceFilter
     {
         private const double R = 20037508.342789244;
 
-        public bool Done          => false;
+        public bool Done => false;
         public bool GeometryChanged => true;
 
         public void Filter(CoordinateSequence seq, int i)
