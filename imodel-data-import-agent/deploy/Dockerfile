@@ -1,10 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # iModel Data Import Agent — container image
 #
-# Build context: the imodel-data-import-agent folder. The container is fully env-driven (see
-# src/config.ts) — it does NOT need the .NET appsettings file. Credentials + ids arrive as
-# environment variables / the injected JobSpec from the Job Framework.
-#
 #   docker build -f deploy/Dockerfile -t imodel-data-import-agent:latest .
 # ─────────────────────────────────────────────────────────────────────────────
 

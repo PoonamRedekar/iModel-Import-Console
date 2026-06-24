@@ -212,7 +212,7 @@ Core DB mapping for `className`, then inserts the feature + geometry into the St
 ## 7. Module Map (Node agent)
 
 ```
-itwinjs-geometry-extractor/            (npm: imodel-data-import-service)
+imodel-data-import-agent/              (npm: imodel-data-import-agent)
 ├── src/
 │   ├── agent/
 │   │   ├── contracts.ts               # JobSpec, StagingBatch, FeatureRecord, JobProgress

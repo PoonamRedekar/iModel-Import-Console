@@ -55,7 +55,7 @@ public sealed class RpcIModelElement
 
   /// <summary>
   /// Values of mapped properties extracted from the loadElementProps JSON response.
-  /// Keys match <c>data_segment_properties.name</c> from Core DB (case-insensitive).
+  /// Keys match <c>source_properties.name</c> from Core DB (case-insensitive).
   /// </summary>
   public Dictionary<string, string?> Properties { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 

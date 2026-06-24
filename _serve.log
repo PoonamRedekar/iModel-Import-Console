@@ -1,0 +1,14 @@
+
+  iModel Data Import  console API + DImES stand-in  
+
+  Listening : http://+:5080/  (port 5080)
+  Health    : GET  http://localhost:5080/health
+  Import    : POST http://localhost:5080/import            (triggers a Job Framework job)
+  Status    : GET  http://localhost:5080/import/{jobId}
+  Batches   : POST http://localhost:5080/staging/batches   (agent → staging, same as STEP 5)
+  Docker    : POST http://host.docker.internal:5080/staging/batches  (container → host)
+  Env       : qa
+  Framework : https://qa-jobs.bentley.com  (agent 'imodel-data-import-service')
+  Press Ctrl+C to stop.
+
+[staging] Deck__x005C__Deck page 0 received=12 staged=12 geom=12 skipped=0

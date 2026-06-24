@@ -104,6 +104,31 @@ dotnet run -- --env dev --show-all
 
 ---
 
+## Testing & Running Locally
+
+To run the **full import loop** locally (serve host + agent + DImES stand-in, with no real Job
+Framework), follow **[`TESTING.md`](TESTING.md)**. It covers a two-terminal workflow and three
+test levels with copy-paste commands:
+
+```powershell
+# Terminal 1 — start the serve host (import API + DImES stand-in on :5080)
+dotnet run -- serve
+
+# Terminal 2 — Level 2 end-to-end: extract from the real iModel and stage
+cd imodel-data-import-agent
+node lib/agent/imodel-import-agent.js --class Deck__x005C__Deck --dimes-url http://localhost:5080
+```
+
+| Level | Proves | Needs |
+|-------|--------|-------|
+| 1 | mapping + DB write | serve host only |
+| 2 | real iModel → extract → stage | serve host + Node agent |
+| 3 | the deployable container | serve host + Docker |
+
+See **[`TESTING.md`](TESTING.md)** for one-time setup, every command, and troubleshooting.
+
+---
+
 ## How It Works
 
 1. **Authenticate** — Acquires a Bearer token via Client Credentials flow from Bentley IMS.

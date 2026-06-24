@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace iModelImportConsole.Services;
 
 /// <summary>
-/// Thin HTTP client for the local iTwin.js geometry service (the <c>itwinjs-geometry-extractor</c>
+/// Thin HTTP client for the local iTwin.js geometry service (the <c>imodel-data-import-agent</c>
 /// Node app running <c>npm run serve</c>).
 ///
 /// .NET has no Bentley geometry kernel, so it cannot turn a B-Rep into a mesh. The Node service

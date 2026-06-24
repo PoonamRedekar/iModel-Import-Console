@@ -13,7 +13,7 @@ namespace iModelImportConsole.Services;
 /// ECClass (not just Deck), so the derived geometry for all element types can be eyeballed on a
 /// map straight from the staging table — without running the full application pipeline.
 ///
-/// For each mapped class (read from the Core DB data_segments metadata "className"):
+/// For each mapped class (read from the Core DB source_definitions metadata "className"):
 ///   1. Ask the local iTwin.js geometry service (npm run serve) for the COMPLETE tessellated
 ///      mesh of up to N elements (B-Reps faceted by the native kernel → indexedMesh.point[]).
 ///   2. Convert mesh vertices (iModel world metres) → WGS84 via the platform coordinate API.
@@ -102,7 +102,7 @@ public static class TrialCenterlineRunner
             if (!await geomClient.IsHealthyAsync(ct))
             {
                 Console.WriteLine($"[ERROR] Geometry service not reachable at {serviceUrl}.");
-                Console.WriteLine("        Start it first:  cd itwinjs-geometry-extractor ; npm run serve");
+                Console.WriteLine("        Start it first:  cd imodel-data-import-agent ; npm run serve");
                 return 1;
             }
             Console.WriteLine("[INFO] Geometry service is healthy.");
@@ -289,7 +289,7 @@ public static class TrialCenterlineRunner
                               $"{(dryRun ? "   (dry-run — nothing inserted)" : "")}");
             if (!dryRun && (grandSpine + grandStored + grandPolys) > 0)
                 Console.WriteLine($"\n  Verify:  SELECT geometry_type, COUNT(*)\n" +
-                                  $"           FROM staging_import_feature_geometries\n" +
+                                  $"           FROM import_staging_instance_geometries\n" +
                                   $"           WHERE itwin_id = '{iTwinId}'\n" +
                                   $"           GROUP BY geometry_type;");
             return 0;
@@ -302,7 +302,7 @@ public static class TrialCenterlineRunner
         }
     }
 
-    /// <summary>Read the "className" from a data_segment metadata JSON string (null if absent).</summary>
+    /// <summary>Read the "className" from a source_definition metadata JSON string (null if absent).</summary>
     private static string? ExtractClassName(string? metadataJson)
     {
         if (string.IsNullOrEmpty(metadataJson)) return null;

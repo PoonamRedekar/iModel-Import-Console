@@ -1,3 +1,4 @@
+using System.Text;
 using Dapper;
 using Npgsql;
 using iModelImportConsole.Config;
@@ -6,6 +7,20 @@ namespace iModelImportConsole.Services;
 
 /// <summary>
 /// Reads property mappings from Core DB and writes staged data to Staging DB.
+/// <para>
+/// The Core/Staging schema was renamed. The C# method/DTO names below are kept stable, but the
+/// SQL targets the current tables (old C# name → new table / column):
+/// <list type="bullet">
+///   <item>DataSegment            → <c>source_definitions</c> (feature_type_id → target_class_id)</item>
+///   <item>DataSegmentProperty    → <c>source_properties</c> (data_segment_id → source_definition_id)</item>
+///   <item>PropertyMapping        → <c>property_mappings</c> (data_segment_property_id → source_property_id)</item>
+///   <item>FeatureType            → <c>target_classes</c> (target_feature_type_id → target_service_class_id)</item>
+///   <item>FeatureTypeSubmission  → <c>target_class_submissions</c> (feature_type_id → target_class_id)</item>
+///   <item>StagingFeature         → <c>import_staging_instances</c> (feature_type_submission_id → target_class_submission_id)</item>
+///   <item>StagingFeatureProperty → <c>import_staging_instance_properties</c> (feature_id → staging_instance_id)</item>
+///   <item>StagingFeatureGeometry → <c>import_staging_instance_geometries</c> (feature_id → staging_instance_id)</item>
+/// </list>
+/// </para>
 /// </summary>
 public class CoreDbService
 {
@@ -27,12 +42,12 @@ public class CoreDbService
     {
         await using var conn = new NpgsqlConnection(_coreConnectionString);
         var sql = @"
-            SELECT ds.id AS Id, ds.name AS Name, ds.display_label AS DisplayLabel,
-                   ds.feature_type_id AS FeatureTypeId, ds.metadata AS Metadata,
-                   ds.data_source_type_id AS DataSourceTypeId
-            FROM data_segments ds
-            WHERE ds.itwin_id = @iTwinId
-              AND ds.metadata::jsonb->>'className' = @ClassName
+            SELECT sd.id AS Id, sd.name AS Name, sd.display_label AS DisplayLabel,
+                   sd.target_class_id AS FeatureTypeId, sd.metadata AS Metadata,
+                   sd.data_source_type_id AS DataSourceTypeId
+            FROM source_definitions sd
+            WHERE sd.itwin_id = @iTwinId
+              AND sd.metadata::jsonb->>'className' = @ClassName
             LIMIT 1";
 
         // Try exact match first
@@ -65,14 +80,14 @@ public class CoreDbService
     {
         await using var conn = new NpgsqlConnection(_coreConnectionString);
         var sql = @"
-            SELECT ds.id AS Id, ds.name AS Name, ds.display_label AS DisplayLabel,
-                   ds.feature_type_id AS FeatureTypeId, ds.metadata AS Metadata,
-                   ds.data_source_type_id AS DataSourceTypeId
-            FROM data_segments ds
-            WHERE ds.itwin_id = @iTwinId
-              AND ds.metadata IS NOT NULL
-              AND ds.metadata::jsonb->>'className' IS NOT NULL
-            ORDER BY ds.name";
+            SELECT sd.id AS Id, sd.name AS Name, sd.display_label AS DisplayLabel,
+                   sd.target_class_id AS FeatureTypeId, sd.metadata AS Metadata,
+                   sd.data_source_type_id AS DataSourceTypeId
+            FROM source_definitions sd
+            WHERE sd.itwin_id = @iTwinId
+              AND sd.metadata IS NOT NULL
+              AND sd.metadata::jsonb->>'className' IS NOT NULL
+            ORDER BY sd.name";
         return (await conn.QueryAsync<DataSegmentInfo>(sql, new { iTwinId })).ToList();
     }
 
@@ -83,10 +98,10 @@ public class CoreDbService
     {
         await using var conn = new NpgsqlConnection(_coreConnectionString);
         var sql = @"
-            SELECT id AS Id, name AS Name, data_segment_id AS DataSegmentId,
+            SELECT id AS Id, name AS Name, source_definition_id AS DataSegmentId,
                    sequence AS Sequence, is_geometry AS IsGeometry
-            FROM data_segment_properties
-            WHERE itwin_id = @iTwinId AND data_segment_id = @DataSegmentId
+            FROM source_properties
+            WHERE itwin_id = @iTwinId AND source_definition_id = @DataSegmentId
             ORDER BY sequence";
         return (await conn.QueryAsync<DataSegmentPropertyInfo>(sql, new { iTwinId, DataSegmentId = dataSegmentId })).ToList();
     }
@@ -99,11 +114,11 @@ public class CoreDbService
         await using var conn = new NpgsqlConnection(_coreConnectionString);
         var sql = @"
             SELECT m.id AS Id, m.target_property_id AS TargetPropertyId,
-                   m.data_segment_id AS DataSegmentId, m.data_segment_property_id AS DataSegmentPropertyId,
+                   m.source_definition_id AS DataSegmentId, m.source_property_id AS DataSegmentPropertyId,
                    m.default_value AS DefaultValue, m.duplicate_detection AS DuplicateDetection,
                    m.use_current_date AS UseCurrentDate, m.formula AS Formula
-            FROM data_segment_property_mappings m
-            WHERE m.itwin_id = @iTwinId AND m.data_segment_id = @DataSegmentId";
+            FROM property_mappings m
+            WHERE m.itwin_id = @iTwinId AND m.source_definition_id = @DataSegmentId";
         return (await conn.QueryAsync<PropertyMappingInfo>(sql, new { iTwinId, DataSegmentId = dataSegmentId })).ToList();
     }
 
@@ -114,10 +129,10 @@ public class CoreDbService
     {
         await using var conn = new NpgsqlConnection(_coreConnectionString);
         var sql = @"
-            SELECT fts.id AS Id, fts.data_template_submission_id AS DataTemplateSubmissionId,
-                   fts.feature_type_id AS FeatureTypeId, fts.status AS Status, fts.bucket_id AS BucketId
-            FROM feature_type_submissions fts
-            WHERE fts.itwin_id = @iTwinId AND fts.feature_type_id = @FeatureTypeId
+            SELECT tcs.id AS Id, tcs.data_template_submission_id AS DataTemplateSubmissionId,
+                   tcs.target_class_id AS FeatureTypeId, tcs.status AS Status, tcs.bucket_id AS BucketId
+            FROM target_class_submissions tcs
+            WHERE tcs.itwin_id = @iTwinId AND tcs.target_class_id = @FeatureTypeId
             LIMIT 1";
         return await conn.QueryFirstOrDefaultAsync<FeatureTypeSubmissionInfo>(sql, new { iTwinId, FeatureTypeId = featureTypeId });
     }
@@ -131,22 +146,22 @@ public class CoreDbService
         var sql = @"
             SELECT dt.id AS Id, dt.name AS Name, dt.display_label AS DisplayLabel, dt.disabled AS Disabled
             FROM data_templates dt
-            JOIN feature_types ft ON ft.data_template_id = dt.id AND ft.itwin_id = dt.itwin_id
-            WHERE dt.itwin_id = @iTwinId AND ft.id = @FeatureTypeId
+            JOIN target_classes tc ON tc.data_template_id = dt.id AND tc.itwin_id = dt.itwin_id
+            WHERE dt.itwin_id = @iTwinId AND tc.id = @FeatureTypeId
             LIMIT 1";
         return await conn.QueryFirstOrDefaultAsync<DataTemplateInfo>(sql, new { iTwinId, FeatureTypeId = featureTypeId });
     }
 
     /// <summary>
-    /// Get feature type details including target_feature_type_id.
+    /// Get target class details including target_service_class_id.
     /// </summary>
     public async Task<FeatureTypeInfo?> GetFeatureTypeAsync(Guid iTwinId, Guid featureTypeId)
     {
         await using var conn = new NpgsqlConnection(_coreConnectionString);
         var sql = @"
             SELECT id AS Id, name AS Name, display_label AS DisplayLabel,
-                   target_service AS TargetService, target_feature_type_id AS TargetFeatureTypeId
-            FROM feature_types
+                   target_service AS TargetService, target_service_class_id AS TargetFeatureTypeId
+            FROM target_classes
             WHERE itwin_id = @ITwinId AND id = @FeatureTypeId
             LIMIT 1";
         return await conn.QueryFirstOrDefaultAsync<FeatureTypeInfo>(sql, new { ITwinId = iTwinId, FeatureTypeId = featureTypeId });
@@ -176,7 +191,7 @@ public class CoreDbService
         await using var conn = new NpgsqlConnection(_stagingConnectionString);
         var id = Guid.NewGuid();
         var sql = @"
-            INSERT INTO staging_import_features (id, itwin_id, feature_type_submission_id, status, system_recommendation, bucket_id)
+            INSERT INTO import_staging_instances (id, itwin_id, target_class_submission_id, status, system_recommendation, bucket_id)
             VALUES (@Id, @ITwinId, @FeatureTypeSubmissionId, 'NEW', 'NEW', @BucketId)";
         await conn.ExecuteAsync(sql, new { Id = id, ITwinId = iTwinId, FeatureTypeSubmissionId = featureTypeSubmissionId, BucketId = bucketId });
         return id;
@@ -190,7 +205,7 @@ public class CoreDbService
         await using var conn = new NpgsqlConnection(_stagingConnectionString);
         var id = Guid.NewGuid();
         var sql = @"
-            INSERT INTO staging_import_feature_properties (id, itwin_id, feature_id, target_property_id, source_value, final_value, bucket_id)
+            INSERT INTO import_staging_instance_properties (id, itwin_id, staging_instance_id, target_property_id, source_value, final_value, bucket_id)
             VALUES (@Id, @ITwinId, @FeatureId, @TargetPropertyId, @SourceValue, @FinalValue, @BucketId)";
         await conn.ExecuteAsync(sql, new
         {
@@ -205,7 +220,7 @@ public class CoreDbService
     }
 
     /// <summary>
-    /// Insert a staging feature geometry into staging_import_feature_geometries.
+    /// Insert a staging feature geometry into import_staging_instance_geometries.
     /// geometryType must be 'POINT', 'LINE', or 'POLYGON' (check constraint).
     /// wkt is a WKT string e.g. "POINT(lon lat alt)" or "POLYGON((lon1 lat1, ...))"
     /// </summary>
@@ -216,8 +231,8 @@ public class CoreDbService
         await using var conn = new NpgsqlConnection(_stagingConnectionString);
         var id = Guid.NewGuid();
         var sql = @"
-            INSERT INTO staging_import_feature_geometries
-                (id, itwin_id, feature_id, geometry_type, source_geometry, bucket_id)
+            INSERT INTO import_staging_instance_geometries
+                (id, itwin_id, staging_instance_id, geometry_type, source_geometry, bucket_id)
             VALUES
                 (@Id, @ITwinId, @FeatureId, @GeometryType,
                  ST_SetSRID(ST_GeomFromText(@Wkt), 4326),
@@ -234,6 +249,120 @@ public class CoreDbService
     }
 
     /// <summary>
+    /// Stage a whole batch of features in a SINGLE connection + transaction using chunked
+    /// multi-row INSERTs. Replaces hundreds of single-row round-trips (each on a fresh connection)
+    /// with a handful of batched commands — essential for remote Postgres latency and production
+    /// page sizes. Atomic per batch: any failure rolls the whole batch back (the agent retries the
+    /// page). Returns the number of features and geometries written.
+    /// </summary>
+    public async Task<(int Features, int Geometries)> StageFeatureBatchAsync(
+        Guid iTwinId, Guid featureTypeSubmissionId, short bucketId,
+        IReadOnlyList<StagedFeatureWrite> features)
+    {
+        if (features.Count == 0)
+            return (0, 0);
+
+        await using var conn = new NpgsqlConnection(_stagingConnectionString);
+        await conn.OpenAsync();
+        await using var tx = await conn.BeginTransactionAsync();
+
+        // Generate feature IDs up front so properties/geometries can reference them in the same tx.
+        var featureIds = new Guid[features.Count];
+        for (int i = 0; i < features.Count; i++)
+            featureIds[i] = Guid.NewGuid();
+
+        // 1) Features.
+        const int featureChunk = 1000;
+        for (int start = 0; start < features.Count; start += featureChunk)
+        {
+            int end = Math.Min(start + featureChunk, features.Count);
+            var sb = new StringBuilder(
+                "INSERT INTO import_staging_instances " +
+                "(id, itwin_id, target_class_submission_id, status, system_recommendation, bucket_id) VALUES ");
+            await using var cmd = new NpgsqlCommand { Connection = conn, Transaction = tx };
+            for (int i = start; i < end; i++)
+            {
+                if (i > start) sb.Append(',');
+                sb.Append($"(@id{i}, @itwin, @fts, 'NEW', 'NEW', @bucket)");
+                cmd.Parameters.AddWithValue($"id{i}", featureIds[i]);
+            }
+            cmd.Parameters.AddWithValue("itwin", iTwinId);
+            cmd.Parameters.AddWithValue("fts", featureTypeSubmissionId);
+            cmd.Parameters.AddWithValue("bucket", bucketId);
+            cmd.CommandText = sb.ToString();
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        // 2) Properties (the high-cardinality table). Chunked to stay well under the 65535
+        //    bind-parameter ceiling: 500 rows * 7 params = 3500 params/command.
+        var propRows = new List<(int FeatureIdx, Guid TargetPropertyId, string? Source, string? Final)>();
+        for (int i = 0; i < features.Count; i++)
+            foreach (var p in features[i].Properties)
+                propRows.Add((i, p.TargetPropertyId, p.SourceValue, p.FinalValue));
+
+        const int propChunk = 500;
+        for (int start = 0; start < propRows.Count; start += propChunk)
+        {
+            int end = Math.Min(start + propChunk, propRows.Count);
+            var sb = new StringBuilder(
+                "INSERT INTO import_staging_instance_properties " +
+                "(id, itwin_id, staging_instance_id, target_property_id, source_value, final_value, bucket_id) VALUES ");
+            await using var cmd = new NpgsqlCommand { Connection = conn, Transaction = tx };
+            cmd.Parameters.AddWithValue("itwin", iTwinId);
+            cmd.Parameters.AddWithValue("bucket", bucketId);
+            for (int r = start; r < end; r++)
+            {
+                var row = propRows[r];
+                if (r > start) sb.Append(',');
+                sb.Append($"(@pid{r}, @itwin, @fid{r}, @tp{r}, @sv{r}, @fv{r}, @bucket)");
+                cmd.Parameters.AddWithValue($"pid{r}", Guid.NewGuid());
+                cmd.Parameters.AddWithValue($"fid{r}", featureIds[row.FeatureIdx]);
+                cmd.Parameters.AddWithValue($"tp{r}", row.TargetPropertyId);
+                cmd.Parameters.AddWithValue($"sv{r}", (object?)row.Source ?? DBNull.Value);
+                cmd.Parameters.AddWithValue($"fv{r}", (object?)row.Final ?? DBNull.Value);
+            }
+            cmd.CommandText = sb.ToString();
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        // 3) Geometries (one per feature that carries WKT). PostGIS parses the WKT as WGS84 (4326).
+        var geomRows = new List<(int FeatureIdx, string Type, string Wkt)>();
+        for (int i = 0; i < features.Count; i++)
+        {
+            var f = features[i];
+            if (!string.IsNullOrEmpty(f.GeometryWkt))
+                geomRows.Add((i, string.IsNullOrEmpty(f.GeometryType) ? "POINT" : f.GeometryType!, f.GeometryWkt!));
+        }
+
+        const int geomChunk = 200;
+        for (int start = 0; start < geomRows.Count; start += geomChunk)
+        {
+            int end = Math.Min(start + geomChunk, geomRows.Count);
+            var sb = new StringBuilder(
+                "INSERT INTO import_staging_instance_geometries " +
+                "(id, itwin_id, staging_instance_id, geometry_type, source_geometry, bucket_id) VALUES ");
+            await using var cmd = new NpgsqlCommand { Connection = conn, Transaction = tx };
+            cmd.Parameters.AddWithValue("itwin", iTwinId);
+            cmd.Parameters.AddWithValue("bucket", bucketId);
+            for (int r = start; r < end; r++)
+            {
+                var row = geomRows[r];
+                if (r > start) sb.Append(',');
+                sb.Append($"(@gid{r}, @itwin, @gfid{r}, @gt{r}, ST_SetSRID(ST_GeomFromText(@wkt{r}), 4326), @bucket)");
+                cmd.Parameters.AddWithValue($"gid{r}", Guid.NewGuid());
+                cmd.Parameters.AddWithValue($"gfid{r}", featureIds[row.FeatureIdx]);
+                cmd.Parameters.AddWithValue($"gt{r}", row.Type);
+                cmd.Parameters.AddWithValue($"wkt{r}", row.Wkt);
+            }
+            cmd.CommandText = sb.ToString();
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await tx.CommitAsync();
+        return (features.Count, geomRows.Count);
+    }
+
+    /// <summary>
     /// Insert a staging feature geometry, automatically transforming from     
     /// <paramref name="fromSrid"/> → EPSG:4326 via PostGIS ST_Transform.      
     /// Use this when the source WKT is in EPSG:3857 (Web Mercator, metres).   
@@ -246,8 +375,8 @@ public class CoreDbService
         await using var conn = new NpgsqlConnection(_stagingConnectionString);
         var id = Guid.NewGuid();
         var sql = @"
-            INSERT INTO staging_import_feature_geometries
-                (id, itwin_id, feature_id, geometry_type, source_geometry, bucket_id)
+            INSERT INTO import_staging_instance_geometries
+                (id, itwin_id, staging_instance_id, geometry_type, source_geometry, bucket_id)
             VALUES
                 (@Id, @ITwinId, @FeatureId, @GeometryType,
                  ST_Transform(ST_SetSRID(ST_GeomFromText(@Wkt), @FromSrid), 4326),
@@ -267,7 +396,7 @@ public class CoreDbService
     /// <summary>
     /// VALIDATION-ONLY insert into a standalone test table (e.g.
     /// <c>staging_import_testimodel_geometries</c>) that mirrors
-    /// <c>staging_import_feature_geometries</c> but WITHOUT a <c>feature_id</c> column.
+    /// <c>import_staging_instance_geometries</c> but WITHOUT a <c>staging_instance_id</c> column.
     /// Used to validate the geometry→centerline approach against OTHER iModels without
     /// touching the real mapping/staging tables.
     /// <para>
@@ -557,7 +686,7 @@ public class CoreDbService
 
     /// <summary>
     /// Computes the medial axis using the polygon geometry that is ALREADY stored
-    /// in staging_import_feature_geometries (by featureId).
+    /// in import_staging_instance_geometries (by stagingInstanceId).
     /// PostGIS reads the geometry directly — no WKT round-trip over the wire.
     /// Returns the medial axis as WKT in EPSG:4326.
     /// </summary>
@@ -573,8 +702,8 @@ public class CoreDbService
                     4326
                 )
             )
-            FROM staging_import_feature_geometries
-            WHERE feature_id = @FeatureId
+            FROM import_staging_instance_geometries
+            WHERE staging_instance_id = @FeatureId
             LIMIT 1";
         var result = await conn.ExecuteScalarAsync<string>(sql,
             new { FeatureId = featureId },
@@ -599,8 +728,8 @@ public class CoreDbService
                    ST_NPoints(source_geometry)                        AS num_points,
                    ST_Length(ST_Transform(source_geometry, 3857))     AS length_m,
                    left(ST_AsText(source_geometry), 120)              AS wkt_preview
-            FROM staging_import_feature_geometries
-            WHERE feature_id = @FeatureId
+            FROM import_staging_instance_geometries
+            WHERE staging_instance_id = @FeatureId
             LIMIT 1";
         var row = await conn.QueryFirstOrDefaultAsync(sql, new { FeatureId = featureId });
         if (row == null)
@@ -620,10 +749,10 @@ public class CoreDbService
     {
         await using var conn = new NpgsqlConnection(_stagingConnectionString);
         var sql = @"
-            SELECT id AS Id, feature_type_submission_id AS FeatureTypeSubmissionId, status AS Status,
+            SELECT id AS Id, target_class_submission_id AS FeatureTypeSubmissionId, status AS Status,
                    system_recommendation AS SystemRecommendation
-            FROM staging_import_features
-            WHERE itwin_id = @ITwinId AND feature_type_submission_id = @FeatureTypeSubmissionId
+            FROM import_staging_instances
+            WHERE itwin_id = @ITwinId AND target_class_submission_id = @FeatureTypeSubmissionId
             ORDER BY id";
         return (await conn.QueryAsync<StagedFeatureInfo>(sql, new { iTwinId, FeatureTypeSubmissionId = featureTypeSubmissionId })).ToList();
     }
@@ -635,10 +764,10 @@ public class CoreDbService
     {
         await using var conn = new NpgsqlConnection(_stagingConnectionString);
         var sql = @"
-            SELECT id AS Id, feature_id AS FeatureId, target_property_id AS TargetPropertyId,
+            SELECT id AS Id, staging_instance_id AS FeatureId, target_property_id AS TargetPropertyId,
                    source_value AS SourceValue, final_value AS FinalValue
-            FROM staging_import_feature_properties
-            WHERE itwin_id = @ITwinId AND feature_id = @FeatureId";
+            FROM import_staging_instance_properties
+            WHERE itwin_id = @ITwinId AND staging_instance_id = @FeatureId";
         return (await conn.QueryAsync<StagedFeaturePropertyInfo>(sql, new { iTwinId, FeatureId = featureId })).ToList();
     }
 }
@@ -727,3 +856,12 @@ public record StagedFeaturePropertyInfo
     public string? SourceValue { get; init; }
     public string? FinalValue { get; init; }
 }
+
+/// <summary>One resolved target-property value to stage for a feature.</summary>
+public sealed record StagedPropertyWrite(Guid TargetPropertyId, string? SourceValue, string? FinalValue);
+
+/// <summary>One feature to stage: its resolved property values plus optional WGS84 WKT geometry.</summary>
+public sealed record StagedFeatureWrite(
+    IReadOnlyList<StagedPropertyWrite> Properties,
+    string? GeometryType,
+    string? GeometryWkt);

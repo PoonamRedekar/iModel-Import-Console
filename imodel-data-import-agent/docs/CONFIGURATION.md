@@ -133,7 +133,7 @@ The `JobFramework` section configures where the client submits jobs (CLI flags o
     "BaseUrl":         "https://qa-jobs.bentley.com",   // Job Framework API
     "DimesStagingUrl": "https://qa-dimes.bentley.com",  // baked into the JobSpec
     "JobStatusUrl":    "https://qa-jobs.bentley.com",   // status callbacks
-    "AgentId":         "imodel-data-import-service"      // registered agent to run
+    "AgentId":         "imodel-data-import-agent"        // registered agent to run
   }
 }
 ```

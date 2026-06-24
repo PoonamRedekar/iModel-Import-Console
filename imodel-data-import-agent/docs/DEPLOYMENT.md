@@ -24,13 +24,13 @@ deploy/
 
 ## 1. Build & push the image
 
-The build context is the `itwinjs-geometry-extractor/` folder. The image is **fully
+The build context is the `imodel-data-import-agent/` folder. The image is **fully
 env-driven** — it bakes in no credentials and needs no `appsettings` file.
 
 ```powershell
-cd itwinjs-geometry-extractor
-docker build -f deploy/Dockerfile -t <registry>/imodel-data-import-service:<tag> .
-docker push <registry>/imodel-data-import-service:<tag>
+cd imodel-data-import-agent
+docker build -f deploy/Dockerfile -t <registry>/imodel-data-import-agent:<tag> .
+docker push <registry>/imodel-data-import-agent:<tag>
 ```
 
 The Dockerfile is two-stage: a `node:20-bookworm` build stage (`npm ci` → `npm run build` →
@@ -119,7 +119,7 @@ covers whole-pod retries; per-batch retries live in the agent.
 Inspect a run:
 
 ```powershell
-kubectl get jobs -l app=imodel-data-import-service
+kubectl get jobs -l app=imodel-data-import-agent
 kubectl logs -l job-id=demo --tail=200
 ```
 
@@ -143,7 +143,7 @@ yourself with an `.env` file. This mirrors the changed-elements `test-docker-bui
 
 ```powershell
 # 1. Prepare the agent's env (real secrets; git-ignored):
-cd itwinjs-geometry-extractor
+cd imodel-data-import-agent
 Copy-Item .env.template .env       # then edit: CLIENT_SECRET, ITWIN_ID, IMODEL_ID, JOB_CLASSES…
 #    Keep DIMES_STAGING_URL=http://host.docker.internal:5080 so the container reaches the host.
 
@@ -163,7 +163,7 @@ which stages them to the DB — a complete loop with no framework involved.
 Manual equivalent of the run step:
 
 ```powershell
-docker run --rm --env-file .env --add-host host.docker.internal:host-gateway imodel-data-import-service:test
+docker run --rm --env-file .env --add-host host.docker.internal:host-gateway imodel-data-import-agent:test
 ```
 
 > **Networking gotcha.** Inside the container, `localhost` is the container — not your machine.
@@ -171,19 +171,7 @@ docker run --rm --env-file .env --add-host host.docker.internal:host-gateway imo
 
 ---
 
-## 6. Optional — always-on geometry service
-
-`k8s/deployment.yaml` runs `src/server.ts` (the warm geometry HTTP service on `:3001`) as a
-long-lived Deployment for ad-hoc extraction. This is **not** part of the import path and is
-optional. Apply it only if a caller needs synchronous geometry:
-
-```powershell
-kubectl apply -f deploy/k8s/deployment.yaml
-```
-
----
-
-## 7. CI/CD
+## 6. CI/CD
 
 `pipelines/cd-pipeline.yaml` builds the image, runs `npm run build`, pushes to the registry, and
 deploys the manifests; `pipelines/cd-range.yaml` defines the environment promotion range

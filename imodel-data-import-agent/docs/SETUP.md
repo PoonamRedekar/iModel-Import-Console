@@ -27,9 +27,9 @@ folder when no environment variables are present.
 
 The file holds **credentials/endpoints only**. iTwin / iModel / changeset ids are **not** stored
 here — they always arrive from the Job Framework client (the JobSpec), or from `ITWIN_ID` /
-`IMODEL_ID` / `CHANGESET_ID` env vars when running the local CLI / HTTP service.
+`IMODEL_ID` / `CHANGESET_ID` env vars when running the agent locally.
 
-`itwinjs-geometry-extractor/appsettings.Development.json` should contain:
+`imodel-data-import-agent/appsettings.Development.json` should contain:
 
 ```jsonc
 {
@@ -53,8 +53,8 @@ Any of these can be overridden per-run with an environment variable (env vars al
 ## 3. Build
 
 ```powershell
-# Node agent / CLI / service
-cd itwinjs-geometry-extractor
+# Node agent
+cd imodel-data-import-agent
 npm install
 npm run build          # tsc → lib/
 
@@ -127,7 +127,7 @@ Normally the **Job Framework** runs the agent for you (triggered by `POST /impor
 debugging you can still run it standalone against the host's staging endpoint:
 
 ```powershell
-cd itwinjs-geometry-extractor
+cd imodel-data-import-agent
 
 # Point geometry (default), one class:
 node lib/agent/imodel-import-agent.js --class Deck__x005C__Deck --dimes-url http://localhost:5080
@@ -160,18 +160,7 @@ a file and feed it to the agent via `JOB_SPEC_FILE` to mimic the production inje
 
 ```powershell
 $env:JOB_SPEC_FILE = "C:\temp\jobspec.json"
-node itwinjs-geometry-extractor\lib\agent\imodel-import-agent.js
-```
-
----
-
-## 7. Optional: the geometry HTTP service
-
-For ad-hoc geometry extraction (not part of the import path) you can run the always-warm
-service from the [README](../README.md):
-
-```powershell
-npm run serve          # POST /geometry, /classes, GET /health on :3001
+node imodel-data-import-agent\lib\agent\imodel-import-agent.js
 ```
 
 ---

@@ -20,6 +20,35 @@ if (args.Length > 0 && args[0].Equals("trial-centerline", StringComparison.Ordin
 if (args.Length > 0 && args[0].Equals("trial-validate-imodel", StringComparison.OrdinalIgnoreCase))
     return await TrialValidateImodelRunner.RunAsync(args.Skip(1).ToArray());
 
+// ── IMPORT JOB fast-path (Job Framework client) ──────────────────────────────
+// `dotnet run -- import-job [--class Deck] [--geometry-mode point|2d-footprint] [--dry-run] [--watch]`
+// Builds a JobSpec from the Core DB mapping and asks the Job Framework to run the Node agent
+// (imodel-data-import-agent). The .NET app is ONLY the client here — all iModel retrieval
+// happens in the agent, all DB writes happen in DImES.
+if (args.Length > 0 && args[0].Equals("import-job", StringComparison.OrdinalIgnoreCase))
+    return await ImportJobRunner.RunAsync(args.Skip(1).ToArray());
+
+// `dotnet run -- import-job-status --job <jobId>` — poll/print a job's current status.
+if (args.Length > 0 && args[0].Equals("import-job-status", StringComparison.OrdinalIgnoreCase))
+    return await ImportJobRunner.StatusAsync(args.Skip(1).ToArray());
+
+// ── DImES STAND-IN fast-path (temporary) ─────────────────────────────────────
+// `dotnet run -- dimes-stub [--url http://localhost:5080/] [--env qa]`
+// Hosts the DImES staging endpoints (GET /health, POST /staging/batches) inside this console
+// app until the real DImES service exists. The Node agent posts batches here and we stage them
+// using the existing Core DB mapping + Staging DB writers. Swap JobFramework:DimesStagingUrl to
+// the real DImES URL when it's ready and stop running this command.
+if (args.Length > 0 && args[0].Equals("dimes-stub", StringComparison.OrdinalIgnoreCase))
+    return await DimesStubRunner.RunAsync(args.Skip(1).ToArray());
+
+// ── SERVE fast-path (console API + DImES stand-in) ───────────────────────────
+// `dotnet run -- serve [--url http://localhost:5080/] [--env qa]`
+// The all-in-one host: POST /import triggers a Job Framework job (via JobFrameworkClient) so you
+// never run the agent by hand; GET /import/{jobId} reports status; POST /staging/batches receives
+// the agent's batches (the temporary DImES stand-in). One process drives the whole round-trip.
+if (args.Length > 0 && args[0].Equals("serve", StringComparison.OrdinalIgnoreCase))
+    return await ImportApiRunner.RunAsync(args.Skip(1).ToArray());
+
 //  Command-line options 
 var envOption = new Option<string>("--env", () => "qa", "Environment: dev or qa");
 var limitOption = new Option<int>("--limit", () => 1000, "Max elements to load per ECClass");

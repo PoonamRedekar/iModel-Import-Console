@@ -118,7 +118,7 @@ public static class TrialValidateImodelRunner
       if (!await geomClient.IsHealthyAsync(ct))
       {
         Console.WriteLine($"[ERROR] Geometry service not reachable at {serviceUrl}.");
-        Console.WriteLine("        Start it first:  cd itwinjs-geometry-extractor ; npm run serve");
+        Console.WriteLine("        Start it first:  cd imodel-data-import-agent ; npm run serve");
         return 1;
       }
       Console.WriteLine("[INFO] Geometry service is healthy.");
