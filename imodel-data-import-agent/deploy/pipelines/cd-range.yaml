@@ -1,0 +1,37 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# cd-range.yaml — environment "range" for the continuous-deployment pipeline.
+#
+# Mirrors the changed-elements `cd-range.yaml` reference: defines the ordered set of
+# environments a build promotes through (dev → qa → prod) and their per-environment settings.
+# cd-pipeline.yaml consumes this as a template parameter so the stage logic is written once.
+# ─────────────────────────────────────────────────────────────────────────────
+parameters:
+  - name: environments
+    type: object
+    default:
+      - name: dev
+        itwinEnv: dev
+        aksNamespace: imodel-import-dev
+        apiBaseUrl: https://dev-api.bentley.com
+        authority: https://qa-ims.bentley.com
+        dimesStagingUrl: https://dev-dimes.bentley.com
+        jobStatusUrl: https://dev-jobs.bentley.com
+        requireApproval: false
+
+      - name: qa
+        itwinEnv: qa
+        aksNamespace: imodel-import-qa
+        apiBaseUrl: https://qa-api.bentley.com
+        authority: https://qa-ims.bentley.com
+        dimesStagingUrl: https://qa-dimes.bentley.com
+        jobStatusUrl: https://qa-jobs.bentley.com
+        requireApproval: false
+
+      - name: prod
+        itwinEnv: prod
+        aksNamespace: imodel-import-prod
+        apiBaseUrl: https://api.bentley.com
+        authority: https://ims.bentley.com
+        dimesStagingUrl: https://dimes.bentley.com
+        jobStatusUrl: https://jobs.bentley.com
+        requireApproval: true

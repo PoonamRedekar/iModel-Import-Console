@@ -1,13 +1,56 @@
-# iTwin.js Complete Geometry Extractor
+# iModel Data Import Service
 
-Gets the **real B-Rep geometry** (faces tessellated into a triangle mesh) that the .NET
-console app cannot decode. The .NET `loadElementProps` call returns only a B-Rep *placement
-transform*; iTwin.js has the native geometry kernel and can facet the solid.
+> npm package: `imodel-data-import-service` — formerly the *iTwin.js geometry extractor*.
 
-It opens a **read-only V2 checkpoint** streamed directly from cloud storage — no full
-briefcase download and no write lease (only read access is required). It reuses the **same
-credentials and IDs** as the .NET app by reading `../appsettings.Development.json` — nothing
-to re-enter.
+The dedicated component responsible for retrieving and processing **all** iModel data —
+**element properties, aspect properties, and geometry** — and pushing it to the **DImES staging
+API**. It runs as a **Job Framework agent**: the .NET console app (the Job Framework *client*)
+builds a `JobSpec` from the Core DB mapping and asks the framework to run this agent, which
+opens a read-only checkpoint, pages through elements, geolocates geometry to WGS84, and posts
+processed batches to DImES.
+
+**The agent holds no database connection** — all DB access stays in DImES/DIES.
+
+It opens a **read-only V2 checkpoint** streamed directly from cloud storage (no briefcase
+download, no write lease). Configuration is **self-contained**: **environment variables** in a
+pod, or this package's own `appsettings(.Development).json` for local development (credentials
+only — it does not depend on the .NET app's settings).
+
+## Documentation
+
+| Doc | What |
+|-----|------|
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Components, interaction + sequence diagrams, data contracts |
+| [`docs/WORKFLOW.md`](docs/WORKFLOW.md) | End-to-end import workflow, step by step |
+| [`docs/SETUP.md`](docs/SETUP.md) | Local setup + running the agent against a real iModel |
+| [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | Every config knob (env vars, JobSpec, appsettings) |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Docker, Kubernetes, Job Framework registration, CI/CD |
+| [`docs/DIMES_STAGING_API.md`](docs/DIMES_STAGING_API.md) | The staging API contract the agent posts to |
+
+## Quick start — run the agent locally
+
+```powershell
+cd itwinjs-geometry-extractor
+npm install
+npm run build
+# Point at a DImES staging endpoint and import one mapped class (point geometry):
+node lib/agent/imodel-import-agent.js --class Deck__x005C__Deck --dimes-url http://localhost:5080
+```
+
+Or drive it through the Job Framework client (.NET), which builds the JobSpec from Core DB:
+
+```powershell
+# from the repo root
+dotnet run -- import-job --dry-run                    # preview the JobSpec
+dotnet run -- import-job --geometry-mode 2d-footprint --watch
+```
+
+---
+
+## Local development tools (geometry only)
+
+The original geometry CLI and HTTP service are retained for local extraction/validation. They
+share the same iTwin.js core (`extractor.ts`) as the agent.
 
 ## Prerequisites
 
@@ -23,7 +66,7 @@ npm install
 npm run build
 ```
 
-## Run
+## Run the geometry CLI
 
 Extract specific elements (use the IDs from `raw-geometry/`):
 
@@ -67,16 +110,20 @@ $env:ITWIN_ENV = "dev"; node lib/extract-geometry.js --ids 0x...
 
 ## Output
 
-One file per element at:
+The CLI writes a **single JSON document to stdout** (diagnostics go to stderr), so you can pipe
+or redirect it:
 
-```
-complete-geometry/<classFullName>/<elementId>.json
+```powershell
+node lib/extract-geometry.js --class "CivilDesignerProductsDynamic:Deck__x005C__Deck" --limit 12 > decks.json
 ```
 
-Each file contains element metadata, a geometry-stream summary, and the **facetted mesh**
-(`point[]` + `pointIndex[]` in iModel-JSON) — the complete shape, including B-Rep solids.
-It also records any `lines` (for sheet/wire bodies) and `partReferences` (shared
-`GeometryPart` geometry) so nothing is silently missed.
+The document is `{ count, chordTolerance, elements: [ ... ] }`. Each element carries metadata, a
+geometry-stream summary, and the **facetted mesh** (`point[]` + `pointIndex[]` in iModel-JSON) —
+the complete shape, including B-Rep solids. It also records any `lines` (for sheet/wire bodies)
+and `partReferences` (shared `GeometryPart` geometry) so nothing is silently missed.
+
+> The CLI no longer writes per-element files to disk. For production imports use the **agent**
+> (`lib/agent/imodel-import-agent.js`), which streams geolocated geometry straight to DImES.
 
 ## HTTP service (call from .NET)
 

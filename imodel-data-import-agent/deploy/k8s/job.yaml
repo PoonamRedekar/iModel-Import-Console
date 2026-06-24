@@ -1,0 +1,69 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# iModel import — Kubernetes Job template (one Job per import run).
+#
+# The Job Framework typically owns Job creation; this manifest documents the exact shape it
+# produces and lets you run an import by hand for testing:
+#
+#   1. Put the JobSpec (from `dotnet run -- import-job --dry-run`) into a ConfigMap:
+#        kubectl create configmap import-job-<id>-spec --from-file=jobspec.json
+#   2. Substitute ${JOB_ID} below and apply.
+#
+# Retries: backoffLimit handles whole-pod failures; per-batch retries are handled inside the
+# agent (exponential backoff in retry.ts). The agent is idempotent per (jobId, class, page).
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: imodel-import-${JOB_ID}
+  labels:
+    app: imodel-data-import-agent
+    job-id: "${JOB_ID}"
+spec:
+  backoffLimit: 2                 # whole-pod retries (Job Framework may also re-queue)
+  ttlSecondsAfterFinished: 3600   # auto-clean finished Jobs after 1h
+  activeDeadlineSeconds: 14400    # hard cap: 4h per import
+  template:
+    metadata:
+      labels:
+        app: imodel-data-import-agent
+        job-id: "${JOB_ID}"
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: agent
+          image: <registry>/imodel-data-import-agent:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: JOB_ID
+              value: "${JOB_ID}"
+            # The full JobSpec is mounted as a file; the agent reads JOB_SPEC_FILE first.
+            - name: JOB_SPEC_FILE
+              value: /etc/import/jobspec.json
+          envFrom:
+            - configMapRef:
+                name: imodel-data-import-config
+            - secretRef:
+                name: imodel-data-import-secrets
+          volumeMounts:
+            - name: jobspec
+              mountPath: /etc/import
+              readOnly: true
+            - name: cache
+              mountPath: /cache
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"      # B-Rep faceting (2d-footprint) is memory-hungry
+      volumes:
+        - name: jobspec
+          configMap:
+            name: import-job-${JOB_ID}-spec
+            items:
+              - key: jobspec.json
+                path: jobspec.json
+        - name: cache
+          emptyDir:
+            sizeLimit: 8Gi

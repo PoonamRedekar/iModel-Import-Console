@@ -1,0 +1,16 @@
+# Build context hygiene — keep the image small and free of local/dev state.
+node_modules/
+lib/
+.cache/
+complete-geometry/
+*.log
+*.tsbuildinfo
+
+# Docs + deploy manifests are not needed inside the runtime image.
+docs/
+deploy/
+README.md
+
+# Never bake secrets into the image (the agent reads them from env at runtime).
+../appsettings.json
+../appsettings.Development.json

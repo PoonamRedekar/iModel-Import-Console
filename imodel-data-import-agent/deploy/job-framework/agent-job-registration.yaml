@@ -1,0 +1,81 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Job Framework — agent registration.
+#
+# Modelled on the changed-elements `agent-job-registration.yaml` reference. Registers the
+# iModel Data Import Service as an agent the Job Framework can schedule. The exact field schema
+# is platform-specific — adapt key names to your Job Framework version; the intent below is
+# stable: identify the agent, its image, how it is invoked, its parameter contract (the
+# JobSpec), resource profile, concurrency, and retry policy.
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: jobframework.bentley.com/v1
+kind: AgentRegistration
+metadata:
+  name: imodel-data-import-agent
+spec:
+  agentId: imodel-data-import-agent
+  displayName: "iModel Data Import Agent"
+  description: >
+    Retrieves element properties, aspect properties, and geometry from an iModel and pushes
+    processed, geolocated batches to the DImES staging API. Holds no database connection.
+
+  # Container the framework runs per job (built from deploy/Dockerfile).
+  image: "<registry>/imodel-data-import-agent:latest"
+  entrypoint: ["node", "lib/agent/imodel-import-agent.js"]
+
+  # How job parameters reach the agent. The framework serializes the JobSpec it receives from
+  # the .NET client and mounts it as a file; the agent reads JOB_SPEC_FILE.
+  parameters:
+    delivery: file
+    fileEnvVar: JOB_SPEC_FILE
+    mountPath: /etc/import/jobspec.json
+    # JSON schema of the JobSpec (see src/agent/contracts.ts).
+    schema:
+      type: object
+      required: [jobId, iTwinId, iModelId, environment, dimesStagingUrl, classes]
+      properties:
+        jobId: { type: string }
+        iTwinId: { type: string }
+        iModelId: { type: string }
+        changesetId: { type: string }
+        environment: { type: string, enum: [dev, qa, prod] }
+        geometryMode: { type: string, enum: [point, 2d-footprint, none] }
+        pageSize: { type: integer, minimum: 1 }
+        chordTolerance: { type: number }
+        dimesStagingUrl: { type: string }
+        jobStatusUrl: { type: string }
+        classes:
+          type: array
+          items:
+            type: object
+            required: [className]
+            properties:
+              className: { type: string }
+              schema: { type: string }
+              properties: { type: array, items: { type: string } }
+              aspectClasses: { type: array, items: { type: string } }
+
+  # Config + secrets the framework must inject (sourced from the platform secret store).
+  env:
+    fromConfigMap: imodel-data-import-config
+    fromSecret: imodel-data-import-secrets
+    required: [CLIENT_ID, CLIENT_SECRET, AUTHORITY, API_BASE_URL, ITWIN_ENV]
+
+  # Status reporting contract the agent uses (job-status-client.ts):
+  #   POST {jobStatusUrl}/jobs/{jobId}/progress
+  #   POST {jobStatusUrl}/jobs/{jobId}/complete
+  status:
+    progressPath: "/jobs/{jobId}/progress"
+    completePath: "/jobs/{jobId}/complete"
+
+  resources:
+    requests: { cpu: "500m", memory: "1Gi" }
+    limits:   { cpu: "2",   memory: "4Gi" }
+
+  concurrency:
+    maxParallelJobs: 4          # CPU-bound faceting; scale horizontally, not per-pod
+    perITwinSerial: true        # avoid two imports racing on the same iTwin
+
+  retry:
+    maxAttempts: 3              # whole-job retries; per-batch retries live in the agent
+    backoff: exponential
+    initialDelaySeconds: 30

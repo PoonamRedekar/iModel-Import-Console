@@ -1,3 +1,9 @@
+# Local credentials with real secrets — the appsettings.json template stays committed
+appsettings.Development.json
+
+# Agent env file with real secrets — the .env.template stays committed
+.env
+
 # Node / TypeScript build artifacts
 node_modules/
 lib/

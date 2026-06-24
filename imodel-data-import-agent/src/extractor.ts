@@ -1,13 +1,13 @@
 /*---------------------------------------------------------------------------------------------
- * Shared geometry-extraction core.
+ * Shared geometry-extraction core (agent runtime).
  *
- * Owns the iTwin.js backend lifecycle (IModelHost + a read-only checkpoint) and the
- * exportGraphics faceting logic. Both the CLI (extract-geometry.ts) and the HTTP service
- * (server.ts) import from here, so there is exactly ONE implementation of
- * "open the iModel once, turn a B-Rep into a mesh".
+ * Owns the iTwin.js backend lifecycle (IModelHost + read-only checkpoints) and the
+ * exportGraphics faceting logic. The agent's geometry service (services/geometry.ts) imports
+ * from here, so there is exactly ONE implementation of "open the iModel once, turn a B-Rep
+ * into a mesh".
  *
- * The host + checkpoint are opened lazily and cached (singleton) so a long-running server
- * stays warm and only pays the auth/open cost on the first request.
+ * The host + checkpoint are opened lazily and cached (singleton) so the long-running agent
+ * stays warm and only pays the auth/open cost once.
  *--------------------------------------------------------------------------------------------*/
 import * as fs from "fs";
 import * as path from "path";
@@ -89,44 +89,9 @@ export interface ElementGeometry {
   partReferences: PartRef[];
 }
 
-export interface ResolveOptions {
-  ids?: string[];
-  className?: string;
-  limit?: number;
-}
-
-/** One ECClass and how many GeometricElement3d instances it has (for class discovery). */
-export interface ClassCount {
-  className: string;
-  count: number;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-/** Make a string safe to use as a file/folder name. */
-export function sanitize(name: string): string {
-  return name.replace(/[<>:"/\\|?*]+/g, "_");
-}
-
-/** Normalize an element id (hex "0x…" or decimal) to a canonical lowercase Id64 hex string,
- *  matching the form iTwin.js returns from exportGraphics (info.elementId). This also undoes
- *  PowerShell evaluating an unquoted "0x…,0x…" list into decimal numbers. */
-export function toHexId(id: string): string {
-  try {
-    return `0x${BigInt(id.trim()).toString(16)}`;
-  } catch {
-    return id.trim().toLowerCase();
-  }
-}
-
-/** Build an ECSQL identifier "[schema].[class]" from "Schema:Class" or "Schema.Class". */
-function classToEcsql(className: string): string {
-  const parts = className.split(/[:.]/);
-  if (parts.length === 2) return `[${parts[0]}].[${parts[1]}]`;
-  return `[${className}]`;
-}
 
 /** Summarize the geometry stream: which primitive types are present and how many entries. */
 function summarizeStream(geom?: GeometryStreamProps): StreamSummary {
@@ -194,7 +159,13 @@ export async function startupHost(verbose = false): Promise<void> {
 
   // IMPORTANT: point the iModels client at THIS environment's API host. The client does not
   // honour IMJS_URL_PREFIX and otherwise defaults to production, which would reject a QA token.
-  const cacheDir = path.join(__dirname, "..", ".cache");
+  //
+  // Cache dir: honour ITWIN_CACHE_DIR when set (the Docker image points it at a writable /cache
+  // owned by the non-root user). Fall back to a local .cache beside the package for host/dev runs
+  // — under /app the non-root container user cannot create .cache, which raised EACCES.
+  const cacheDir = process.env.ITWIN_CACHE_DIR?.trim()
+    ? process.env.ITWIN_CACHE_DIR.trim()
+    : path.join(__dirname, "..", ".cache");
   fs.mkdirSync(cacheDir, { recursive: true });
   const iModelsClient = new IModelsClient({
     api: { baseUrl: `${config.apiBaseUrl}/imodels` },
@@ -287,73 +258,6 @@ export async function openCheckpointFor(key: {
   });
   _dbCache.set(cacheKey, db);
   return { db, changesetId };
-}
-
-/** List the GeometricElement3d ECClasses present in an iModel, with instance counts.
- *  Optionally filter to classes whose name contains `contains` (case-insensitive). */
-export async function listClasses(
-  db: IModelDb,
-  contains?: string,
-): Promise<ClassCount[]> {
-  const ecsql =
-    `SELECT ec_classname(ECClassId, 'c') AS name, COUNT(*) AS cnt ` +
-    `FROM bis.GeometricElement3d GROUP BY ec_classname(ECClassId, 'c')`;
-  const needle = contains?.toLowerCase();
-  const out: ClassCount[] = [];
-  const reader = db.createQueryReader(ecsql);
-  for await (const row of reader) {
-    const arr = row.toArray();
-    const className = String(arr[0] ?? "");
-    const count = Number(arr[1] ?? 0);
-    if (!className) continue;
-    if (needle && !className.toLowerCase().includes(needle)) continue;
-    out.push({ className, count });
-  }
-  out.sort((a, b) => b.count - a.count);
-  return out;
-}
-
-/** Resolve which element ids to process: explicit ids (normalized to hex), or an ECSQL query
- *  by class (or all GeometricElement3d) capped at `limit`.
- *
- *  The class may be given as:
- *   - "Schema:Class" / "Schema.Class" → queried directly (polymorphic, efficient).
- *   - a bare "Class" name (no schema, e.g. the short className stored in the Core DB segment
- *     metadata like "Deck__x005C__Deck") → matched across all 3D elements via
- *     ec_classname(ECClassId,'c'). This lets callers that only know the leaf class name
- *     (not its schema) still resolve elements.
- */
-export async function resolveElementIds(
-  db: IModelDb,
-  opts: ResolveOptions,
-): Promise<string[]> {
-  if (opts.ids && opts.ids.length > 0) return opts.ids.map(toHexId);
-
-  const limit = opts.limit && opts.limit > 0 ? opts.limit : 1000;
-
-  let ecsql: string;
-  if (opts.className) {
-    if (/[:.]/.test(opts.className)) {
-      // Fully-qualified Schema:Class / Schema.Class — query the class table directly.
-      ecsql = `SELECT ECInstanceId FROM ${classToEcsql(opts.className)}`;
-    } else {
-      // Bare class name — match on the class-name component, schema unknown.
-      const escaped = opts.className.replace(/'/g, "''");
-      ecsql =
-        `SELECT ECInstanceId FROM bis.GeometricElement3d ` +
-        `WHERE ec_classname(ECClassId, 'c') = '${escaped}'`;
-    }
-  } else {
-    ecsql = `SELECT ECInstanceId FROM bis.GeometricElement3d`;
-  }
-
-  const ids: string[] = [];
-  const reader = db.createQueryReader(ecsql);
-  for await (const row of reader) {
-    ids.push(toHexId(row.toArray()[0] as string));
-    if (ids.length >= limit) break;
-  }
-  return ids;
 }
 
 /**

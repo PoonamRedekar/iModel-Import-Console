@@ -1,0 +1,23 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Non-secret configuration for the iModel Data Import Service agent.
+# Secrets (CLIENT_SECRET, DIMES_TOKEN, JOB_STATUS_TOKEN) live in a Secret — see
+# secret.example.yaml. The per-job parameters (iTwin/iModel/changeset/classes) are injected
+# by the Job Framework as the JobSpec, NOT here.
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: imodel-data-import-config
+  labels:
+    app: imodel-data-import-service
+data:
+  ITWIN_ENV: "qa"
+  API_BASE_URL: "https://qa-api.bentley.com"
+  AUTHORITY: "https://qa-ims.bentley.com"
+  # Endpoints the agent talks to. DImES is the ONLY data sink (no DB in the agent).
+  DIMES_STAGING_URL: "https://qa-dimes.bentley.com"
+  JOB_STATUS_URL: "https://qa-jobs.bentley.com"
+  # Default processing knobs (overridable per-job by the JobSpec).
+  PAGE_SIZE: "200"
+  GEOMETRY_MODE: "point"
+  CHORD_TOL: "0.01"

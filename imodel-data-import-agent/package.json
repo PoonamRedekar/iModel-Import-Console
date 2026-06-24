@@ -1,0 +1,26 @@
+{
+  "name": "imodel-data-import-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "iModel Data Import Agent — the dedicated Job Framework agent that retrieves and processes ALL iModel data (element properties, aspect properties, and geometry) using the iTwin.js native kernel. It receives a JobSpec, pages through elements, geolocates geometry to WGS84, and pushes processed batches to the DImES staging API. It holds NO database connection (all DB access stays in DImES/DIES).",
+  "main": "lib/agent/imodel-import-agent.js",
+  "scripts": {
+    "build": "tsc",
+    "agent": "npm run build && node lib/agent/imodel-import-agent.js",
+    "start:agent": "node lib/agent/imodel-import-agent.js",
+    "start": "node lib/agent/imodel-import-agent.js"
+  },
+  "dependencies": {
+    "@itwin/core-backend": "^4.10.0",
+    "@itwin/core-bentley": "^4.10.0",
+    "@itwin/core-common": "^4.10.0",
+    "@itwin/core-geometry": "^4.10.0",
+    "@itwin/imodels-access-backend": "^4.1.0",
+    "@itwin/imodels-client-authoring": "^4.4.0",
+    "@itwin/service-authorization": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "typescript": "^5.4.0"
+  }
+}

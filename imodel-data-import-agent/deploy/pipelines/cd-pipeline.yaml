@@ -1,0 +1,118 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# cd-pipeline.yaml — CI/CD for the iModel Data Import Agent (Azure Pipelines).
+#
+# Mirrors the changed-elements `cd-pipeline.yaml` reference:
+#   • Build stage  — build + test the Node agent, build & push the container image, publish the
+#                    .NET Job Framework client.
+#   • Deploy stages — for each environment in cd-range.yaml: apply config/secrets and register
+#                    the Job Framework agent.
+#
+# Adapt service connections (ACR, AKS), variable groups, and the Job Framework registration
+# step to your org. Paths below are relative to the imodel-data-import-agent folder.
+# ─────────────────────────────────────────────────────────────────────────────
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include:
+      - imodel-data-import-agent/**
+      - Services/JobFramework/**
+
+variables:
+  imageRepository: imodel-data-import-agent
+  containerRegistry: <your-acr>.azurecr.io
+  dockerRegistryServiceConnection: <acr-service-connection>
+  aksServiceConnection: <aks-service-connection>
+  tag: "$(Build.BuildId)"
+  workingDir: imodel-data-import-agent
+
+resources:
+  repositories: []
+
+stages:
+  # ── Build & push ────────────────────────────────────────────────────────────
+  - stage: Build
+    displayName: Build & Push
+    jobs:
+      - job: BuildAgent
+        displayName: Build Node agent + image
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: "20.x"
+            displayName: Use Node 20
+
+          - script: npm ci
+            workingDirectory: $(workingDir)
+            displayName: npm ci
+
+          - script: npm run build
+            workingDirectory: $(workingDir)
+            displayName: tsc build
+
+          # Place for `npm test` once unit tests are added (retry/geo/contracts are pure units).
+          - script: npm test --if-present
+            workingDirectory: $(workingDir)
+            displayName: npm test (if present)
+
+          - task: Docker@2
+            displayName: Build & push image
+            inputs:
+              command: buildAndPush
+              repository: $(imageRepository)
+              dockerfile: $(workingDir)/deploy/Dockerfile
+              buildContext: $(workingDir)
+              containerRegistry: $(dockerRegistryServiceConnection)
+              tags: |
+                $(tag)
+                latest
+
+      - job: BuildClient
+        displayName: Build .NET Job Framework client
+        pool:
+          vmImage: windows-latest
+        steps:
+          - task: UseDotNet@2
+            inputs:
+              version: "8.x"
+          - script: dotnet build iModelImportConsole.csproj -c Release
+            displayName: dotnet build (client)
+
+  # ── Deploy per environment (dev → qa → prod) ────────────────────────────────
+  - template: cd-range.yaml   # provides `parameters.environments`
+
+  - ${{ each env in parameters.environments }}:
+      - stage: Deploy_${{ env.name }}
+        displayName: Deploy ${{ env.name }}
+        dependsOn: Build
+        condition: succeeded()
+        jobs:
+          - deployment: DeployAgent
+            displayName: Register agent + apply manifests (${{ env.name }})
+            environment: imodel-import-${{ env.name }}   # ADO Environment (gates approvals)
+            pool:
+              vmImage: ubuntu-latest
+            strategy:
+              runOnce:
+                deploy:
+                  steps:
+                    - task: KubernetesManifest@1
+                      displayName: Apply ConfigMap + Secret
+                      inputs:
+                        action: deploy
+                        kubernetesServiceConnection: $(aksServiceConnection)
+                        namespace: ${{ env.aksNamespace }}
+                        manifests: |
+                          $(workingDir)/deploy/k8s/configmap.yaml
+                          $(workingDir)/deploy/k8s/secret.yaml
+
+                    - task: KubernetesManifest@1
+                      displayName: Register Job Framework agent
+                      inputs:
+                        action: deploy
+                        kubernetesServiceConnection: $(aksServiceConnection)
+                        namespace: ${{ env.aksNamespace }}
+                        manifests: |
+                          $(workingDir)/deploy/job-framework/agent-job-registration.yaml
